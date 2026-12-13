@@ -100,6 +100,15 @@ final class CodeTextView: NSTextView {
             T[.lineHighlight].setFill()
             line.intersection(rect).fill()
         }
+        // Where a program being debugged has stopped.
+        if let pane, let stopped = pane.debugLine, var band = pane.lineRect(stopped) {
+            band.origin.x = 0
+            band.size.width = bounds.width
+            if band.intersects(rect) {
+                T[.warning].withAlphaComponent(0.22).setFill()
+                band.intersection(rect).fill()
+            }
+        }
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
@@ -111,6 +120,51 @@ final class CodeTextView: NSTextView {
         let menu = super.menu(for: event) ?? NSMenu()
         pane?.addContextItems(to: menu)
         return menu
+    }
+
+    // MARK: Code assistance
+
+    private var hoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        pane?.assist.mouseMoved(to: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        pane?.assist.mouseLeft()
+    }
+
+    /// The completion list, while open, takes the arrow keys, Return, Tab and Escape.
+    override func keyDown(with event: NSEvent) {
+        if pane?.assist.handleKey(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pane?.assist.dismissAll()
+        // ⌘-click goes to the definition of what was clicked.
+        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, event.clickCount == 1, let pane {
+            let index = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+            setSelectedRange(NSRange(location: index, length: 0))
+            pane.assist.goTo(.definition, at: index)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        pane?.assist.dismissAll()
+        return super.resignFirstResponder()
     }
 }
 
@@ -152,8 +206,40 @@ final class GutterView: FlippedView {
             let text = "\(line + 1)" as NSString
             let size = text.size(withAttributes: attributes)
             text.draw(at: NSPoint(x: bounds.width - size.width - 10, y: y + (rect.height - size.height) / 2), withAttributes: attributes)
+            let mid = y + rect.height / 2
+            if pane.hasBreakpoint(line + 1) {
+                T[.error].setFill()
+                NSBezierPath(ovalIn: NSRect(x: 3, y: mid - 5, width: 10, height: 10)).fill()
+            } else if let severity = pane.assist.lineSeverity[line] {
+                (severity == 1 ? T[.error] : severity == 2 ? T[.warning] : T[.accent]).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 5, y: mid - 3, width: 6, height: 6)).fill()
+            }
+            if pane.debugLine == line + 1 {
+                // An arrow at the line a debugged program has stopped on.
+                let arrow = NSBezierPath()
+                arrow.move(to: NSPoint(x: 3, y: mid - 5))
+                arrow.line(to: NSPoint(x: 13, y: mid))
+                arrow.line(to: NSPoint(x: 3, y: mid + 5))
+                arrow.close()
+                T[.warning].setFill()
+                arrow.fill()
+            }
             line += 1
         }
+    }
+
+    /// A click in the gutter sets or clears a breakpoint on that line.
+    override func mouseDown(with event: NSEvent) {
+        guard let pane, let layout = pane.textView.layoutManager, let container = pane.textView.textContainer else { return }
+        let textView = pane.textView
+        let point = textView.convert(event.locationInWindow, from: nil)
+        let inContainer = NSPoint(x: container.lineFragmentPadding + 1, y: point.y - textView.textContainerOrigin.y)
+        let length = (textView.string as NSString).length
+        var index = length
+        if layout.numberOfGlyphs > 0, inContainer.y < layout.usedRect(for: container).maxY {
+            index = layout.characterIndexForGlyph(at: layout.glyphIndex(for: inContainer, in: container))
+        }
+        pane.toggleBreakpoint(line: pane.lineIndex(for: index) + 1)
     }
 }
 
@@ -235,7 +321,7 @@ final class EditorPane: Pane, NSTextViewDelegate {
     private var gutterWidth: CGFloat {
         let digits = max(3, String(lineStarts.count).count)
         let sample = String(repeating: "8", count: digits) as NSString
-        return ceil(sample.size(withAttributes: [.font: font]).width) + 22
+        return ceil(sample.size(withAttributes: [.font: font]).width) + 30
     }
 
     private func layoutViews() {
@@ -253,6 +339,120 @@ final class EditorPane: Pane, NSTextViewDelegate {
     @objc private func scrolled() {
         gutter.needsDisplay = true
         applyVisibleSpans()
+        if loaded { assist.dismissAll() }
+    }
+
+    // MARK: Code intelligence
+
+    /// Completion, hovers, problems and code commands for this editor.
+    private(set) lazy var assist = CodeAssist(editor: self)
+    var uri: String { LSP.uri(path) }
+    private(set) lazy var languageID = LanguageID.forPath(path)
+    /// False for images, binary files and files too large to edit.
+    var isTextDocument: Bool { loaded && placeholder == nil }
+    var documentVersion: Int { version }
+    var text: String { textView.string }
+    /// The line (counting from 1) where a program being debugged has stopped.
+    var debugLine: Int? {
+        didSet {
+            textView.needsDisplay = true
+            gutter.needsDisplay = true
+        }
+    }
+
+    func gutterNeedsDisplay() { gutter.needsDisplay = true }
+
+    func position(at offset: Int) -> (line: Int, character: Int) {
+        let line = lineIndex(for: offset)
+        return (line, max(0, offset - lineStarts[line]))
+    }
+
+    func offset(line: Int, character: Int) -> Int {
+        TextEdits.offset(line: line, character: character, starts: lineStarts, length: (textView.string as NSString).length)
+    }
+
+    /// The rectangle of a line (counting from 1), in the text view's coordinates.
+    func lineRect(_ line: Int) -> NSRect? {
+        guard let layout = textView.layoutManager, lineStarts.indices.contains(line - 1) else { return nil }
+        let start = lineStarts[line - 1]
+        let length = (textView.string as NSString).length
+        var rect = start >= length
+            ? layout.extraLineFragmentRect
+            : layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: start), effectiveRange: nil)
+        guard rect.height > 0 else { return nil }
+        rect.origin.y += textView.textContainerOrigin.y
+        return rect
+    }
+
+    func hasBreakpoint(_ line: Int) -> Bool {
+        workspace.breakpoints[path]?.contains(line) ?? false
+    }
+
+    func toggleBreakpoint(line: Int) {
+        var lines = workspace.breakpoints[path] ?? []
+        if let i = lines.firstIndex(of: line) { lines.remove(at: i) } else { lines.append(line) }
+        workspace.breakpoints[path] = lines.isEmpty ? nil : lines.sorted()
+        gutter.needsDisplay = true
+        workspace.breakpointsChanged(in: path)
+    }
+
+    /// Replaces several ranges at once, as a single change that undoes in one step.
+    private func replaceAll(_ changes: [(NSRange, String)]) {
+        let length = (textView.string as NSString).length
+        let valid = changes.filter { NSMaxRange($0.0) <= length }.sorted { $0.0.location < $1.0.location }
+        guard !valid.isEmpty else { return }
+        let ranges = valid.map { NSValue(range: $0.0) }
+        guard textView.shouldChangeText(inRanges: ranges, replacementStrings: valid.map(\.1)) else { return }
+        textView.textStorage?.beginEditing()
+        for (range, text) in valid.reversed() {
+            textView.textStorage?.replaceCharacters(in: range, with: text)
+        }
+        textView.textStorage?.endEditing()
+        textView.didChangeText()
+    }
+
+    /// Applies text edits from a language server or an extension.
+    func apply(textEdits edits: [[String: Any]]) {
+        guard placeholder == nil else { return }
+        let changes = TextEdits.ranges(edits, in: textView.string as NSString, starts: lineStarts)
+        var cursor = textView.selectedRange().location
+        for (range, text) in changes {
+            let delta = (text as NSString).length - range.length
+            if NSMaxRange(range) <= cursor { cursor += delta } else if range.location < cursor { cursor = range.location + (text as NSString).length }
+        }
+        assist.isApplying = true
+        replaceAll(changes)
+        assist.isApplying = false
+        let length = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: min(max(0, cursor), length), length: 0))
+    }
+
+    /// Inserts a completion over `range`, along with any extra edits it brings
+    /// (such as an import), and leaves `selection` selected inside it.
+    func insertCompletion(range: NSRange, text: String, selection: NSRange?, additional: [[String: Any]]) {
+        var changes = TextEdits.ranges(additional, in: textView.string as NSString, starts: lineStarts)
+            .filter { NSIntersectionRange($0.0, range).length == 0 && $0.0.location != range.location }
+        var shift = 0
+        for (r, t) in changes where NSMaxRange(r) <= range.location { shift += (t as NSString).length - r.length }
+        changes.append((range, text))
+        replaceAll(changes)
+        let start = range.location + shift
+        let chosen = selection.map { NSRange(location: start + $0.location, length: $0.length) }
+            ?? NSRange(location: start + (text as NSString).length, length: 0)
+        if NSMaxRange(chosen) <= (textView.string as NSString).length {
+            textView.setSelectedRange(chosen)
+            textView.scrollRangeToVisible(chosen)
+        }
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        assist.willChange(replacement: replacementString)
+        return true
+    }
+
+    override func dispose() {
+        assist.dismissAll()
+        workspace.intelligence.closed(self)
     }
 
     // MARK: Appearance
@@ -381,10 +581,26 @@ final class EditorPane: Pane, NSTextViewDelegate {
         dirty = false
         textChanged(initial: true)
         language = (try? Core.call(String.self, "syntax.detect", ["path": path, "first_line": String(text.prefix(200))])) ?? "Plain Text"
+        if loaded {
+            // Reloaded from disk: tell the language servers too.
+            workspace.intelligence.changed(self)
+        } else {
+            loaded = true
+            workspace.intelligence.opened(self)
+        }
+        assist.applyDiagnostics()
     }
 
     func save() {
         guard placeholder == nil else { return }
+        if AppState.shared.settings.formatOnSave {
+            assist.format { [weak self] in self?.write() }
+        } else {
+            write()
+        }
+    }
+
+    private func write() {
         let text = textView.string
         do {
             try FileManager.default.createDirectory(atPath: path.deletingLastPathComponent, withIntermediateDirectories: true)
@@ -402,6 +618,7 @@ final class EditorPane: Pane, NSTextViewDelegate {
             dirty = false
             workspace.paneChanged(self)
             workspace.refreshGit()
+            workspace.intelligence.saved(self)
         } catch {
             Dialog.error("\(path.lastPathComponent) could not be saved", error.localizedDescription, in: view.window)
         }
@@ -451,6 +668,8 @@ final class EditorPane: Pane, NSTextViewDelegate {
             workspace.paneChanged(self)
         }
         textChanged(initial: false)
+        workspace.intelligence.changed(self)
+        assist.didChange()
     }
 
     private func textChanged(initial: Bool) {
@@ -470,6 +689,7 @@ final class EditorPane: Pane, NSTextViewDelegate {
     func textViewDidChangeSelection(_ notification: Notification) {
         gutter.needsDisplay = true
         workspace.window?.cursorMoved(in: self)
+        if loaded { assist.selectionChanged() }
     }
 
     private func recomputeLineStarts() {
@@ -695,6 +915,17 @@ final class EditorPane: Pane, NSTextViewDelegate {
 
     func addContextItems(to menu: NSMenu) {
         menu.insertItem(.separator(), at: 0)
+        let code: [(String, () -> Void)] = [
+            ("Go to Definition", { [weak self] in self?.assist.goTo(.definition) }),
+            ("Find References", { [weak self] in self?.assist.findReferences() }),
+            ("Rename Symbol…", { [weak self] in self?.assist.rename() }),
+            ("Quick Fix…", { [weak self] in self?.assist.showCodeActions() }),
+            ("Format Document", { [weak self] in self?.assist.format() }),
+        ]
+        for (title, action) in code.reversed() {
+            menu.insertItem(BlockMenuItem(title, action), at: 0)
+        }
+        menu.insertItem(.separator(), at: code.count)
         let reveal = BlockMenuItem("Reveal in Finder") { [path] in
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         }

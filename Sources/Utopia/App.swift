@@ -6,8 +6,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = ThemeManager.shared
+        // Language servers and extensions need the PATH a terminal would have.
+        Shell.load()
+        ExtensionCatalog.registerLanguages()
         controller = MainWindowController()
-        NSApp.mainMenu = buildMenu()
+        let menu = buildMenu()
+        NSApp.mainMenu = menu
+        Keymap.shared.register(menu: menu)
         controller.show()
         // A scripted check run stays in the background instead of taking the keyboard.
         let scripted = ProcessInfo.processInfo.environment["UTOPIA_RUN"] != nil
@@ -72,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.addItem(standard("About Utopia", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
             m.addSeparator()
             m.add("Settings…", key: ",") { c.showPane(.settings) }
-            m.add("Extensions…") { c.showPane(.extensions) }
+            m.add("Keyboard Shortcuts…", key: ",", modifiers: [.command, .option]) { c.showPane(.keys) }
             m.add("Choose Theme…", key: "t", modifiers: [.command, .control]) { c.showThemePicker() }
             m.addSeparator()
             m.addItem(standard("Hide Utopia", #selector(NSApplication.hide(_:)), "h"))
@@ -126,10 +131,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.add("Terminal", key: "`", modifiers: [.control]) { c.current?.showTerminal() }
             m.add("Claude", key: "\u{1b}", modifiers: [.command]) { c.showPane(.claude) }
             m.addSeparator()
-            m.add("Split Right", key: "\\") { c.current?.dock.splitActive(.right) }
-            m.add("Split Down", key: "\\", modifiers: [.command, .option]) { c.current?.dock.splitActive(.bottom) }
-            m.add("Next Tab", key: "}") { c.current?.dock.cycleTab(1) }
-            m.add("Previous Tab", key: "{") { c.current?.dock.cycleTab(-1) }
+            m.add("Split Right", key: "\\") { c.current?.activeDock.splitActive(.right) }
+            m.add("Split Down", key: "\\", modifiers: [.command, .option]) { c.current?.activeDock.splitActive(.bottom) }
+            m.add("Next Tab", key: "}") { c.current?.activeDock.cycleTab(1) }
+            m.add("Previous Tab", key: "{") { c.current?.activeDock.cycleTab(-1) }
+            m.add("Move Tab to New Window", key: "n", modifiers: [.command, .control]) {
+                if let ws = c.current, let ref = ws.activeDock.activePane { ws.moveToNewWindow(ref) }
+            }
+            m.add("Bring All Panes Back to This Window") { c.current?.gatherFloats() }
             m.addSeparator()
             m.add("Use This Layout for New Workspaces") { c.saveLayoutAsDefault() }
             m.add("Reset Layout") { c.resetLayout() }
@@ -144,6 +153,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.add("Use My Own Text Colours") { AppState.shared.update { $0.overrides.enabled.toggle() } }
             m.addSeparator()
             m.addItem(standard("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
+        }
+
+        top("Go") { m in
+            let assist = { [weak self] in self?.editor()?.assist }
+            m.add("Go to Definition", key: "\u{F70F}", modifiers: []) { assist()?.goTo(.definition) }
+            m.add("Go to Type Definition") { assist()?.goTo(.typeDefinition) }
+            m.add("Go to Implementation", key: "\u{F70F}", modifiers: [.command]) { assist()?.goTo(.implementation) }
+            m.add("Find References", key: "\u{F70F}", modifiers: [.shift]) { assist()?.findReferences() }
+            m.addSeparator()
+            m.add("Go to Symbol in File…", key: "o", modifiers: [.command, .control]) { assist()?.showSymbols() }
+            m.add("Go to Symbol in Workspace…", key: "t") { c.showWorkspaceSymbols() }
+            m.add("Go Back", key: "-", modifiers: [.control]) { c.current?.intelligence.goBack() }
+            m.add("Go Forward", key: "_", modifiers: [.control]) { c.current?.intelligence.goForward() }
+            m.addSeparator()
+            m.add("Next Problem", key: "\u{F70B}", modifiers: []) { c.goToProblem(1) }
+            m.add("Previous Problem", key: "\u{F70B}", modifiers: [.shift]) { c.goToProblem(-1) }
+            m.addSeparator()
+            m.add("Suggest Completions", key: " ", modifiers: [.control]) { assist()?.requestCompletion(trigger: nil) }
+            m.add("Show Hover", key: "i", modifiers: [.command, .option]) {
+                if let e = self.editor() { e.assist.showHover(at: e.textView.selectedRange().location) }
+            }
+            m.add("Rename Symbol…", key: "\u{F705}", modifiers: []) { assist()?.rename() }
+            m.add("Quick Fix…", key: ".") { assist()?.showCodeActions() }
+            m.add("Format Document", key: "F", modifiers: [.option]) { assist()?.format() }
+            m.addSeparator()
+            m.add("Problems", key: "M") { c.showPane(.problems) }
+            m.add("Output", key: "U") { c.showPane(.output) }
+            m.add("Restart Language Servers") { c.current?.intelligence.restart() }
+        }
+
+        top("Debug") { m in
+            let debugger = { c.current?.debugger }
+            m.add("Start or Continue", key: "\u{F708}", modifiers: []) { debugger()?.startOrContinue() }
+            m.add("Stop", key: "\u{F708}", modifiers: [.shift]) { debugger()?.stop() }
+            m.add("Restart", key: "\u{F708}", modifiers: [.command, .shift]) { debugger()?.restart() }
+            m.add("Pause", key: "\u{F709}", modifiers: []) { debugger()?.pause() }
+            m.addSeparator()
+            m.add("Step Over", key: "\u{F70D}", modifiers: []) { debugger()?.stepOver() }
+            m.add("Step Into", key: "\u{F70E}", modifiers: []) { debugger()?.stepIn() }
+            m.add("Step Out", key: "\u{F70E}", modifiers: [.shift]) { debugger()?.stepOut() }
+            m.addSeparator()
+            m.add("Toggle Breakpoint", key: "\u{F70C}", modifiers: []) { [weak self] in
+                if let e = self?.editor() { e.toggleBreakpoint(line: e.cursorPosition.line) }
+            }
+            m.add("Remove All Breakpoints") {
+                guard let ws = c.current else { return }
+                let files = Array(ws.breakpoints.keys)
+                ws.breakpoints = [:]
+                files.forEach { ws.breakpointsChanged(in: $0) }
+                ws.editors.forEach { $0.gutterNeedsDisplay() }
+            }
+            m.addSeparator()
+            m.add("Show Debug Pane", key: "D") { c.showPane(.debug) }
+        }
+
+        top("Extensions") { m in
+            m.add("Browse and Manage Extensions…", key: "X") { c.showPane(.extensions) }
+            m.add("Restart Extensions") { c.current?.extensionHost.restart() }
+            m.add("Show Extension Output") {
+                guard let ws = c.current else { return }
+                ws.showTool(.output)
+                (ws.pane(for: .tool(.output)) as? OutputPane)?.select("Extensions")
+            }
+            m.add("Open Extension Settings File") {
+                let path = ExtensionSettings.userFile
+                if !FileManager.default.fileExists(atPath: path) {
+                    try? "{\n}\n".write(toFile: path, atomically: true, encoding: .utf8)
+                }
+                c.current?.openFile(path)
+            }
         }
 
         top("Workspace") { m in

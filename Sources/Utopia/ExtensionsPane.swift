@@ -25,6 +25,11 @@ private struct VSXSearch: Decodable {
     let extensions: [VSXExtension]
 }
 
+/// One extension's own page in the registry, which names its downloads.
+private struct VSXDetail: Decodable {
+    let files: VSXFiles?
+}
+
 /// Searches the Open VSX registry and installs extensions from it.
 final class ExtensionsModel: ObservableObject {
     @Published var query = ""
@@ -33,19 +38,55 @@ final class ExtensionsModel: ObservableObject {
     @Published var status = "Loading…"
     @Published var busy: Set<String> = []
     @Published var installed: [String: InstalledExtension] = [:]
+    @Published var onDisk: [InstalledCode] = ExtensionCatalog.installed()
+    @Published var borrowable: [InstalledCode] = ExtensionCatalog.borrowable()
+    @Published var showBorrowable = false
     @Published var revision = 0
     private var generation = 0
-    private var observer: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
     init() {
-        observer = NotificationCenter.default.addObserver(forName: .themeChanged, object: nil, queue: .main) { [weak self] _ in
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .themeChanged, object: nil, queue: .main) { [weak self] _ in
             self?.revision += 1
-        }
+        })
+        observers.append(center.addObserver(forName: .extensionsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.onDisk = ExtensionCatalog.installed()
+            self?.borrowable = ExtensionCatalog.borrowable()
+        })
         search()
     }
 
     deinit {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    /// Whether the programs extensions need are there, in a sentence.
+    var runtimeNote: String {
+        if let node = ExtensionCatalog.node { return "Extensions run with Node.js at \(node.abbreviatingTilde)." }
+        return "Node.js was not found, so extensions that run code cannot start. Install it (for example with “brew install node”)."
+    }
+
+    /// The registry's name for this Mac's kind of processor.
+    private static var platform: String {
+        #if arch(arm64)
+        return "darwin-arm64"
+        #else
+        return "darwin-x64"
+        #endif
+    }
+
+    /// Extensions with programs inside publish one build per platform; the
+    /// one for this Mac is used when there is one, else the universal build.
+    private static func download(for ext: VSXExtension) -> (URL, URL?)? {
+        let base = "https://open-vsx.org/api/\(ext.namespace)/\(ext.name)"
+        if let url = URL(string: "\(base)/\(platform)"), let data = try? Data(contentsOf: url),
+           let detail = try? JSONDecoder().decode(VSXDetail.self, from: data),
+           let link = detail.files?.download.flatMap(URL.init(string:)) {
+            return (link, detail.files?.sha256.flatMap(URL.init(string:)))
+        }
+        guard let link = ext.files?.download.flatMap(URL.init(string:)) else { return nil }
+        return (link, ext.files?.sha256.flatMap(URL.init(string:)))
     }
 
     func search() {
@@ -77,11 +118,13 @@ final class ExtensionsModel: ObservableObject {
     }
 
     func install(_ ext: VSXExtension) {
-        guard let link = ext.files?.download, let url = URL(string: link), !busy.contains(ext.id) else { return }
+        guard !busy.contains(ext.id) else { return }
         busy.insert(ext.id)
-        let checksum = ext.files?.sha256.flatMap(URL.init(string:))
         Core.background { [weak self] in
             let result = Result { () -> InstalledExtension in
+                guard let (url, checksum) = ExtensionsModel.download(for: ext) else {
+                    throw Core.Failure(message: "The registry lists no download for this extension.")
+                }
                 let data = try Data(contentsOf: url)
                 // The registry publishes a checksum beside each package.
                 if let checksum, let expected = try? String(contentsOf: checksum, encoding: .utf8) {
@@ -104,6 +147,8 @@ final class ExtensionsModel: ObservableObject {
                     self.installed[ext.id] = info
                     ThemeManager.shared.reloadCatalog()
                     NotificationCenter.default.post(name: .themeChanged, object: nil)
+                    // Extensions that run code start in every open workspace.
+                    ExtensionCatalog.invalidate()
                 case .failure(let error):
                     Dialog.error("\(ext.title) could not be installed", error.localizedDescription)
                 }
@@ -116,11 +161,63 @@ struct ExtensionsView: View {
     @ObservedObject var model: ExtensionsModel
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Extensions").font(.system(size: 15, weight: .semibold)).foregroundColor(.theme(.fg))
-                Text("From the Open VSX registry of VS Code extensions. Themes work today. Extensions that run code — language support, linters, debuggers — need VS Code's extension host, which Utopia does not have yet: they unpack, but do nothing.")
+                Text("From the Open VSX registry of VS Code extensions. Themes, language support, linters, formatters and debuggers work. What an extension draws itself — its own side views and web pages — does not appear in Utopia.")
                     .font(.system(size: 12)).foregroundColor(.theme(.muted)).fixedSize(horizontal: false, vertical: true)
+                Text(model.runtimeNote).font(.system(size: 11.5)).foregroundColor(.theme(.muted))
+                if !model.onDisk.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("INSTALLED").font(.system(size: 10.5, weight: .semibold)).foregroundColor(.theme(.muted))
+                        ForEach(model.onDisk) { ext in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(get: { ext.isEnabled }, set: { ExtensionCatalog.setEnabled(ext.id, $0) }))
+                                    .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                                Text(ext.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg))
+                                Text(ext.version).font(.system(size: 11)).foregroundColor(.theme(.muted))
+                                Text(ext.summary).font(.system(size: 11)).foregroundColor(.theme(.muted)).lineLimit(1)
+                                Spacer()
+                                Button("Remove") { ExtensionCatalog.uninstall(ext) }.controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.theme(.sidebarBg))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                if !model.borrowable.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            model.showBorrowable.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: model.showBorrowable ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                                Text("FROM THE VS CODE ON THIS MAC  \(model.borrowable.filter(\.isEnabled).count) of \(model.borrowable.count) on")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundColor(.theme(.muted))
+                        }
+                        .buttonStyle(.plain)
+                        if model.showBorrowable {
+                            Text("These are used where VS Code keeps them, and only the ones you switch on. Some publishers, Microsoft among them, license their extensions for use in their own products only.")
+                                .font(.system(size: 11)).foregroundColor(.theme(.muted)).fixedSize(horizontal: false, vertical: true)
+                            ForEach(model.borrowable) { ext in
+                                HStack(spacing: 8) {
+                                    Toggle("", isOn: Binding(get: { ext.isEnabled }, set: { ExtensionCatalog.setBorrowed(ext.id, $0) }))
+                                        .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                                    Text(ext.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg))
+                                    Text(ext.origin == .vscodeBundled ? "built into VS Code" : ext.id).font(.system(size: 11)).foregroundColor(.theme(.muted)).lineLimit(1)
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.theme(.sidebarBg))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
                 HStack(spacing: 10) {
                     TextField("Search Open VSX", text: $model.query)
                         .textFieldStyle(.roundedBorder)
@@ -138,14 +235,13 @@ struct ExtensionsView: View {
                 }
             }
             .padding(16)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(model.results) { ext in
-                        ExtensionRow(ext: ext, model: model)
-                        Divider().opacity(0.35)
-                    }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(model.results) { ext in
+                    ExtensionRow(ext: ext, model: model)
+                    Divider().opacity(0.35)
                 }
             }
+        }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.theme(.bg))
@@ -195,10 +291,8 @@ private struct ExtensionRow: View {
     @ViewBuilder
     private func installedNote(_ info: InstalledExtension) -> some View {
         if info.themes.isEmpty {
-            Text(info.runsCode
-                ? "Installed, but it does nothing here yet: it needs VS Code's extension host."
-                : "Installed. It contributes no themes, which is all Utopia uses so far.")
-                .font(.system(size: 11.5)).foregroundColor(.theme(.warning))
+            Text(info.runsCode ? "Installed and started in the open workspaces." : "Installed.")
+                .font(.system(size: 11.5)).foregroundColor(.theme(.added))
         } else {
             HStack(spacing: 6) {
                 Text("Installed. Apply:").font(.system(size: 11.5)).foregroundColor(.theme(.muted))

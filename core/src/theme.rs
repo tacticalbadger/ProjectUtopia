@@ -699,8 +699,11 @@ mod tests {
 
     #[test]
     fn reads_a_vscode_theme_with_an_include_and_comments() {
-        let dir = std::env::temp_dir().join(format!("utopia-theme-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // The extension sits in a folder of its own, so that scanning its
+        // parent finds nothing left behind by other runs.
+        let home = std::env::temp_dir().join(format!("utopia-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("me.kid-1.0.0");
         std::fs::create_dir_all(dir.join("themes")).unwrap();
         std::fs::write(
             dir.join("themes/base.json"),
@@ -737,7 +740,7 @@ mod tests {
         assert_eq!(v["colors"]["selection"], "#888888");
         assert_eq!(syntect_theme(&id).unwrap().scopes.len(), 2);
 
-        let parent = dir.parent().unwrap().to_string_lossy().into_owned();
+        let parent = home.to_string_lossy().into_owned();
         let cat = catalog(&json!({"dirs": [{"path": parent, "source": "Test"}]})).unwrap();
         let found = cat
             .as_array()
@@ -745,6 +748,6 @@ mod tests {
             .iter()
             .any(|t| t["id"] == id.as_str() && t["extension"] == "me.kid" && t["kind"] == "dark");
         assert!(found);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

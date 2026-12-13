@@ -80,14 +80,34 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         center.addObserver(self, selector: #selector(layout), name: NSView.frameDidChangeNotification, object: root)
         center.addObserver(self, selector: #selector(themeChanged), name: .themeChanged, object: nil)
         center.addObserver(self, selector: #selector(settingsChanged), name: .settingsChanged, object: nil)
+        center.addObserver(self, selector: #selector(extensionsChanged), name: .extensionsChanged, object: nil)
 
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            if let self, event.window === self.window, let content = self.window.contentView, let frame = content.superview {
-                self.current?.dock.noteClick(in: content.hitTest(frame.convert(event.locationInWindow, from: nil)))
+        // A click anywhere in a dock, in this window or a pane window, tells
+        // that dock which of its groups the user is working in.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            if let content = event.window?.contentView, let frame = content.superview {
+                let hit = content.hitTest(frame.convert(event.locationInWindow, from: nil))
+                var view = hit
+                while let current = view {
+                    if let dock = current as? DockView {
+                        dock.noteClick(in: hit)
+                        break
+                    }
+                    view = current.superview
+                }
             }
             return event
         }
 
+        // Commands that extensions add are offered in the command palette.
+        commandSources.append { [weak self] in
+            guard let ws = self?.current else { return [] }
+            return ws.extensionHost.commands.map { command in
+                PaletteItem(title: command.title, subtitle: "Extension", symbol: "puzzlepiece.extension") {
+                    ws.extensionHost.run(command: command.id)
+                }
+            }
+        }
         scanProjects()
         themeChanged()
         layout()
@@ -129,6 +149,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         welcome.applyTheme()
         loaded.values.forEach { $0.applyTheme() }
         refreshChrome()
+    }
+
+    /// Extensions were installed, removed or switched: every open workspace starts afresh with the new set.
+    @objc private func extensionsChanged() {
+        loaded.values.forEach { $0.restartExtensions() }
     }
 
     @objc private func settingsChanged() {
@@ -193,6 +218,34 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 right.append(.init(text: editor.language, symbol: nil, action: nil))
             }
         }
+        if let ws = current {
+            let counts = ws.intelligence.counts
+            if counts.errors + counts.warnings > 0 || !ws.intelligence.running.isEmpty {
+                left.append(.init(text: "\(counts.errors)  ⚠ \(counts.warnings)", symbol: "xmark.circle") { [weak self] in
+                    self?.showPane(.problems)
+                })
+            }
+            if let progress = ws.intelligence.statusText {
+                left.append(.init(text: progress, symbol: "gearshape.2", action: nil))
+            }
+            for item in ws.extensionHost.statusItems.values.sorted(by: { $0.priority > $1.priority }) where !item.text.isEmpty {
+                let command = item.command
+                right.append(.init(text: String(item.text.prefix(40)), symbol: nil, action: command == nil ? nil : { [weak ws] in
+                    if let command { ws?.extensionHost.execute(command: command) }
+                }))
+            }
+            if ws.debugger.isActive {
+                left.append(.init(text: ws.debugger.state == .paused ? "Paused" : "Debugging", symbol: "ladybug") { [weak self] in
+                    self?.showPane(.debug)
+                })
+            }
+            let servers = ws.intelligence.running
+            if !servers.isEmpty {
+                right.append(.init(text: servers.joined(separator: " · "), symbol: "bolt.horizontal") { [weak self] in
+                    self?.showPane(.output)
+                })
+            }
+        }
         if let statusMessage { left.append(.init(text: statusMessage, symbol: "hourglass", action: nil)) }
         right.append(.init(text: T.name, symbol: "paintpalette") { [weak self] in self?.showThemePicker() })
         statusBar.left = left
@@ -204,21 +257,89 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     func workspaceUpdated(_ ws: WorkspaceController) {
         branchInfo[ws.id] = (ws.git.branchLabel, ws.git.changed.count)
         refreshChrome()
+        if ws === current { ws.extensionHost.activeEditorChanged(ws.activeEditor) }
     }
 
     func layoutChanged(in ws: WorkspaceController) {
         guard let i = records.firstIndex(where: { $0.id == ws.id }) else { return }
-        records[i].layout = ws.snapshot()
+        remember(ws, at: i)
         state.save()
     }
 
+    private func remember(_ ws: WorkspaceController, at i: Int) {
+        records[i].layout = ws.snapshot()
+        records[i].floats = ws.floatRecords()
+        records[i].breakpoints = ws.breakpoints
+    }
+
     func cursorMoved(in editor: EditorPane) {
-        if current?.activeEditor === editor { refreshStatus() }
+        guard let ws = current, ws.activeEditor === editor else { return }
+        refreshStatus()
+        ws.extensionHost.activeEditorChanged(editor)
     }
 
     func setStatus(_ message: String?, busy: Bool = false) {
         statusMessage = message
         refreshStatus()
+    }
+
+    /// Clears a passing message, unless something else has replaced it since.
+    func clearStatus(ifShowing message: String) {
+        if statusMessage == message { setStatus(nil) }
+    }
+
+    /// Offers a list to choose from, filtered by what is typed. `onDismiss`
+    /// runs when the list goes away without a choice.
+    func pick(placeholder: String, items: [PaletteItem], onDismiss: (() -> Void)? = nil) {
+        palette.show(in: root, placeholder: placeholder, onCancel: onDismiss) { query in
+            items.filter { fuzzyMatches(query, $0.title) || fuzzyMatches(query, $0.subtitle) }
+        }
+    }
+
+    /// Finds symbols anywhere in the workspace as their names are typed.
+    func showWorkspaceSymbols() {
+        guard let ws = current else { return }
+        palette.showAsync(in: root, placeholder: "Go to a symbol in \(ws.name)") { [weak ws] query, done in
+            guard let ws else {
+                done([])
+                return
+            }
+            ws.intelligence.askWorkspace(.workspaceSymbol, ["query": query]) { answers in
+                var items: [PaletteItem] = []
+                for answer in answers {
+                    for symbol in (answer as? [[String: Any]] ?? []).prefix(200) {
+                        guard let name = symbol["name"] as? String, let location = LSP.location(symbol["location"]) else { continue }
+                        let path = LSP.path(location.uri) ?? ""
+                        items.append(PaletteItem(title: name, subtitle: path.relative(to: ws.path),
+                                                 symbol: SymbolKind.symbol(symbol["kind"] as? Int ?? 0)) {
+                            ws.intelligence.open(uri: location.uri, range: location.range)
+                        })
+                    }
+                }
+                done(items)
+            }
+        }
+    }
+
+    /// Moves to the next or previous problem in the file being edited.
+    func goToProblem(_ direction: Int) {
+        guard let ws = current, let editor = ws.activeEditor else { return }
+        let list = ws.intelligence.diagnostics(for: editor.uri)
+        guard !list.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        let here = editor.cursorPosition
+        let line = here.line - 1
+        let column = here.column - 1
+        let target: Diagnostic
+        if direction > 0 {
+            target = list.first { ($0.line, $0.character) > (line, column) } ?? list[0]
+        } else {
+            target = list.last { ($0.line, $0.character) < (line, column) } ?? list[list.count - 1]
+        }
+        editor.goTo(line: target.line + 1, column: target.character)
+        editor.assist.showHover(at: editor.offset(line: target.line, character: target.character))
     }
 
     // MARK: Workspaces
@@ -278,7 +399,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         palette.dismiss(cancelled: false)
         if let leaving = current {
             leaving.deactivate()
-            if let i = records.firstIndex(where: { $0.id == leaving.id }) { records[i].layout = leaving.snapshot() }
+            if let i = records.firstIndex(where: { $0.id == leaving.id }) { remember(leaving, at: i) }
         }
         let ws: WorkspaceController
         if let existing = loaded[id] {
@@ -303,7 +424,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
         let position = openRecords.firstIndex { $0.id == id } ?? 0
         if let ws = loaded[id] {
-            records[index].layout = ws.snapshot()
+            remember(ws, at: index)
             guard ws.shutdown(force: false) else { return }
             loaded[id] = nil
         }
@@ -499,11 +620,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             palette.dismiss(cancelled: true)
             return
         }
-        guard window.isKeyWindow else {
+        let inPaneWindow = current?.floats.contains { $0.window.isKeyWindow } ?? false
+        guard window.isKeyWindow || inPaneWindow else {
             NSApp.keyWindow?.performClose(nil)
             return
         }
-        guard let ws = current, let ref = ws.dock.activePane else { return }
+        guard let ws = current, let ref = ws.activeDock.activePane else { return }
         ws.requestClose([ref])
     }
 
@@ -541,6 +663,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     func resetLayout() {
         guard let ws = current else { return }
+        ws.gatherFloats()
         let keep = ws.dock.model.allTabs.filter { $0.kind == .editor || $0.kind == .diff }
         let fresh = DockLayout.standard(isRepo: ws.isRepo)
         let model = ws.dock.model
@@ -574,7 +697,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 text = String(query[..<colon])
             }
             if text.isEmpty {
-                return ws.dock.model.allTabs.filter { $0.kind == .editor }.map { ref in
+                return ws.allTabs.filter { $0.kind == .editor }.map { ref in
                     PaletteItem(title: ref.id.lastPathComponent, subtitle: ref.id.relative(to: ws.path).deletingLastPathComponent,
                                 symbol: FileIcon.symbol(for: ref.id, isDir: false), hint: "open") {
                         ws.openFile(ref.id, line: line)
@@ -642,17 +765,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     func showCommandPalette() {
-        var commands: [PaletteItem] = []
-        func collect(_ menu: NSMenu, _ path: String) {
-            for item in menu.items {
-                if let sub = item.submenu {
-                    collect(sub, path.isEmpty ? item.title : "\(path) › \(item.title)")
-                } else if let block = item as? BlockMenuItem, block.isEnabled, !path.isEmpty {
-                    commands.append(PaletteItem(title: item.title, subtitle: path, hint: block.shortcutText) { block.perform() })
-                }
-            }
+        // The menu bar is the list of commands; shortcuts shown are the current ones.
+        var commands: [PaletteItem] = Keymap.shared.commands.map { command in
+            PaletteItem(title: command.title, subtitle: command.path, hint: command.shortcut?.display ?? "") { command.perform() }
         }
-        if let main = NSApp.mainMenu { collect(main, "") }
+        commands += extraCommands()
         palette.show(in: root, placeholder: "Run a command") { query in
             commands.filter { fuzzyMatches(query, $0.title) }
                 .enumerated()
@@ -662,6 +779,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 }
                 .map(\.element)
         }
+    }
+
+    /// Commands that are not in the menu bar, such as those extensions add.
+    var commandSources: [() -> [PaletteItem]] = []
+
+    private func extraCommands() -> [PaletteItem] {
+        commandSources.flatMap { $0() }
     }
 
     func showThemePicker() {
@@ -714,7 +838,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         pollTimer?.invalidate()
         if let monitor { NSEvent.removeMonitor(monitor) }
         for (id, ws) in loaded {
-            if let i = records.firstIndex(where: { $0.id == id }) { records[i].layout = ws.snapshot() }
+            if let i = records.firstIndex(where: { $0.id == id }) { remember(ws, at: i) }
             _ = ws.shutdown(force: true)
         }
         state.saveNow()
@@ -768,12 +892,111 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     default: break
                     }
                 }
+                let codes: [String: UInt16] = ["a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
+                                               "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,
+                                               "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31,
+                                               "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, ";": 41, "\\": 42, ",": 43,
+                                               "/": 44, "n": 45, "m": 46, ".": 47, "`": 50]
                 if let chars = parts.first,
                    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil, characters: chars,
-                                                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: 0) {
+                                                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: codes[chars.lowercased()] ?? 0) {
                     let handled = NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
                     NSLog("Utopia: key \(arg) handled=\(handled)")
+                }
+            case "rebind":
+                // "rebind:view.command-palette=cmd+shift+y"; an empty right side removes it.
+                let parts = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                if parts.count == 2, Keymap.shared.command(parts[0]) != nil {
+                    Keymap.shared.set(Shortcut(string: parts[1]), for: parts[0])
+                    NSLog("Utopia: \(parts[0]) is now \(Keymap.shared.command(parts[0])?.shortcut?.display ?? "unbound")")
+                } else {
+                    NSLog("Utopia: no command \(parts.first ?? "")")
+                }
+            case "cursor":
+                // "cursor:12,5" puts the insertion point on line 12, column 5 (both from 1).
+                let p = arg.split(separator: ",").compactMap { Int($0) }
+                if p.count == 2, let editor = current?.activeEditor {
+                    let at = editor.offset(line: p[0] - 1, character: p[1] - 1)
+                    editor.textView.setSelectedRange(NSRange(location: at, length: 0))
+                    editor.textView.scrollRangeToVisible(NSRange(location: at, length: 0))
+                }
+            case "typechar":
+                // Types text one character at a time, as the keyboard would.
+                if let editor = current?.activeEditor {
+                    for ch in arg { editor.textView.insertText(String(ch), replacementRange: editor.textView.selectedRange()) }
+                }
+            case "logline":
+                if let editor = current?.activeEditor {
+                    let lines = editor.text.components(separatedBy: "\n")
+                    for n in arg.split(separator: ",").compactMap({ Int($0) }) where lines.indices.contains(n - 1) {
+                        NSLog("%@", "Utopia: \(editor.path.lastPathComponent) line \(n): [\(lines[n - 1])]")
+                    }
+                }
+            case "suggest": current?.activeEditor?.assist.requestCompletion(trigger: nil)
+            case "accept": current?.activeEditor?.assist.accept()
+            case "hover":
+                if let editor = current?.activeEditor { editor.assist.showHover(at: editor.textView.selectedRange().location) }
+            case "definition": current?.activeEditor?.assist.goTo(.definition)
+            case "references": current?.activeEditor?.assist.findReferences()
+            case "renameto": current?.activeEditor?.assist.rename(to: arg)
+            case "format": current?.activeEditor?.assist.format()
+            case "symbols": current?.activeEditor?.assist.showSymbols()
+            case "wsymbols": showWorkspaceSymbols()
+            case "actions":
+                current?.activeEditor?.assist.codeActions { actions in
+                    NSLog("Utopia: code actions: \(actions.map(\.0))")
+                    if let n = Int(arg), actions.indices.contains(n) { actions[n].1() }
+                }
+            case "where":
+                if let editor = current?.activeEditor {
+                    let p = editor.cursorPosition
+                    NSLog("Utopia: at \(editor.path.lastPathComponent):\(p.line):\(p.column) completing=\(editor.assist.isCompleting)")
+                }
+            case "problems":
+                if let ws = current {
+                    let c = ws.intelligence.counts
+                    NSLog("Utopia: problems errors=\(c.errors) warnings=\(c.warnings) servers=\(ws.intelligence.running)")
+                    for (uri, items) in ws.intelligence.allDiagnostics {
+                        for d in items.prefix(6) {
+                            NSLog("Utopia:   \((LSP.path(uri) ?? uri).lastPathComponent):\(d.line + 1):\(d.character + 1) [\(d.severity)] \(d.message.prefix(90))")
+                        }
+                    }
+                }
+            case "breakpoint":
+                if let line = Int(arg), let editor = current?.activeEditor { editor.toggleBreakpoint(line: line) }
+            case "debug":
+                if let ws = current {
+                    switch arg {
+                    case "start": ws.debugger.start()
+                    case "continue": ws.debugger.resume()
+                    case "over": ws.debugger.stepOver()
+                    case "in": ws.debugger.stepIn()
+                    case "out": ws.debugger.stepOut()
+                    case "stop": ws.debugger.stop()
+                    case "state":
+                        let d = ws.debugger
+                        let top = d.frames.indices.contains(d.selectedFrame) ? d.frames[d.selectedFrame] : nil
+                        NSLog("%@", "Utopia: debugger \(d.state.rawValue) reason=[\(d.stopReason)] frame=\(top.map { "\($0.name) \(($0.path ?? "").lastPathComponent):\($0.line)" } ?? "-") frames=\(d.frames.count) scopes=\(d.scopes.map(\.name))")
+                        if let first = d.scopes.first {
+                            d.children(of: first) {
+                                NSLog("%@", "Utopia: locals \((first.children ?? []).prefix(8).map { "\($0.name)=\($0.value)" })")
+                            }
+                        }
+                    default:
+                        if arg.hasPrefix("eval ") { ws.debugger.evaluate(String(arg.dropFirst(5))) }
+                    }
+                }
+            case "exthost":
+                if let ws = current {
+                    let host = ws.extensionHost
+                    NSLog("%@", "Utopia: extension host running=\(host.isRunning) commands=\(host.commands.map(\.id)) status=\(host.statusItems.values.map(\.text))")
+                    if arg.hasPrefix("run ") { host.run(command: String(arg.dropFirst(4))) }
+                }
+            case "output":
+                if let ws = current {
+                    let text = ws.intelligence.output.contents(arg)
+                    NSLog("%@", "Utopia: output[\(arg)] \(text.suffix(600))")
                 }
             case "selectall": current?.activeEditor?.textView.selectAll(nil)
             case "comment": current?.activeEditor?.toggleComment()
@@ -843,7 +1066,40 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     ws.dock.rebuild()
                     ws.dockChanged()
                 }
-            case "split": current?.dock.splitActive(arg == "down" ? .bottom : .right)
+            case "split": current?.activeDock.splitActive(arg == "down" ? .bottom : .right)
+            case "tearoff":
+                if let ws = current, let kind = PaneKind(rawValue: arg), let ref = ws.allTabs.first(where: { $0.kind == kind }) {
+                    ws.moveToNewWindow(ref)
+                    NSLog("Utopia: pane windows now \(ws.floats.count)")
+                }
+            case "floatdrop":
+                // Drops a pane from wherever it is onto the middle of the first pane window.
+                if let ws = current, let kind = PaneKind(rawValue: arg), let ref = ws.allTabs.first(where: { $0.kind == kind }),
+                   let float = ws.floats.first, let source = ws.dock(holding: ref) {
+                    DockDrag.ref = ref
+                    DockDrag.sourceGroupID = source.model.group(containing: ref)?.id
+                    DockDrag.dock = source
+                    ws.beginPaneDrag()
+                    let b = float.dock.bounds
+                    if let (target, _) = float.dock.dropTarget(at: NSPoint(x: b.midX, y: b.midY)) {
+                        float.dock.performDrop(target)
+                    }
+                    ws.endPaneDrag(ref, from: source, at: .zero, dropped: true)
+                    DockDrag.ref = nil
+                    DockDrag.dock = nil
+                    NSLog("Utopia: pane window holds \(float.dock.model.allTabs.map { $0.kind.rawValue })")
+                }
+            case "floatcapture":
+                if let float = current?.floats.first {
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                    task.arguments = ["-x", "-o", "-l", "\(float.window.windowNumber)", arg]
+                    try? task.run()
+                    task.waitUntilExit()
+                }
+            case "gather":
+                current?.gatherFloats()
+                NSLog("Utopia: pane windows now \(current?.floats.count ?? -1)")
             case "claude": sendSelectionToClaude()
             case "switch": if let i = Int(arg) { switchToIndex(i - 1) }
             case "close": closeActiveTab()
@@ -853,7 +1109,15 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     NSLog("%@%@ frame=%@ hidden=%d", String(repeating: "  ", count: depth), String(describing: type(of: v)), NSStringFromRect(v.frame), v.isHidden ? 1 : 0)
                     v.subviews.forEach { dump($0, depth + 1) }
                 }
-                if let dock = current?.dock { dump(dock, 0) }
+                if let kind = PaneKind(rawValue: arg), let ws = current, let ref = ws.allTabs.first(where: { $0.kind == kind }) {
+                    // One pane's views, to any depth, with each table's row count.
+                    func deep(_ v: NSView, _ depth: Int) {
+                        let rows = (v as? NSTableView).map { " rows=\($0.numberOfRows) columns=\($0.tableColumns.map { Int($0.width) })" } ?? ""
+                        NSLog("%@%@ frame=%@ hidden=%d%@", String(repeating: "  ", count: depth), String(describing: type(of: v)), NSStringFromRect(v.frame), v.isHidden ? 1 : 0, rows)
+                        if depth < 12 { v.subviews.forEach { deep($0, depth + 1) } }
+                    }
+                    deep(ws.paneView(for: ref), 0)
+                } else if let dock = current?.dock { dump(dock, 0) }
             case "capture":
                 // A picture of this window alone, exactly as it is on screen.
                 let task = Process()

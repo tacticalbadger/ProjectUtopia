@@ -9,6 +9,7 @@ pub mod git;
 pub mod graph;
 pub mod highlight;
 pub mod jsonc;
+pub mod rpc;
 pub mod search;
 pub mod theme;
 pub mod vsix;

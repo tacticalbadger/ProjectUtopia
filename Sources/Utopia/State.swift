@@ -31,6 +31,25 @@ struct Settings: Codable {
     var claudeCommand = "claude"
     /// Start Claude Code as soon as its pane shows, without waiting to be asked.
     var claudeAutoStart = false
+    /// The user's own shortcuts: command id to "cmd+shift+p"; "" removes one.
+    var keybindings: [String: String] = [:]
+    /// Language servers the user has set up: language id to a command line.
+    var languageServers: [String: String] = [:]
+    /// Start language servers found on this Mac without being asked.
+    var codeIntelligence = true
+    /// Extensions that are installed but switched off, by id.
+    var disabledExtensions: [String] = []
+    /// Extensions from the VS Code installed on this Mac that the user has switched on, by id.
+    var borrowedExtensions: [String] = []
+    /// Where node is, for running extensions. Empty means look on the PATH.
+    var nodePath = ""
+    var formatOnSave = false
+}
+
+/// A pane window that was pulled out of the main window.
+struct FloatRecord: Codable {
+    var frame: String
+    var layout: DockNode
 }
 
 struct WorkspaceRecord: Codable {
@@ -40,6 +59,9 @@ struct WorkspaceRecord: Codable {
     var isOpen: Bool
     var lastUsed: Double
     var layout: DockNode?
+    var floats: [FloatRecord] = []
+    /// Breakpoints, as file path to line numbers.
+    var breakpoints: [String: [Int]] = [:]
 
     init(path: String) {
         id = UUID().uuidString
@@ -58,6 +80,8 @@ struct WorkspaceRecord: Codable {
         isOpen = try c.decodeIfPresent(Bool.self, forKey: .isOpen) ?? false
         lastUsed = try c.decodeIfPresent(Double.self, forKey: .lastUsed) ?? 0
         layout = try? c.decodeIfPresent(DockNode.self, forKey: .layout)
+        floats = (try? c.decodeIfPresent([FloatRecord].self, forKey: .floats)) ?? []
+        breakpoints = (try? c.decodeIfPresent([String: [Int]].self, forKey: .breakpoints)) ?? [:]
     }
 }
 

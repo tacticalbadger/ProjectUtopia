@@ -93,6 +93,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/Utopia "$APP/Contents/MacOS/Utopia"
 
+# The extension host is a Node program that ships inside the app.
+mkdir -p "$APP/Contents/Resources/exthost"
+cp Resources/exthost/*.js "$APP/Contents/Resources/exthost/"
+
 ICONSET="build/AppIcon.iconset"
 rm -rf "$ICONSET"
 swift scripts/make-icon.swift "$ICONSET"

@@ -141,7 +141,7 @@ final class SourceControlPane: Pane, NSTableViewDataSource, NSTableViewDelegate 
         hint.stringValue = status.repo ? "No changes. The working tree is clean." : "This folder is not a git repository yet."
         table.reloadData()
         layoutViews()
-        workspace.dock.refreshTabs()
+        workspace.docks.forEach { $0.refreshTabs() }
     }
 
     // MARK: Table

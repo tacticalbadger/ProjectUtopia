@@ -41,6 +41,12 @@ pub fn dispatch(method: &str, a: &Value) -> CallResult {
         "theme.catalog" => crate::theme::catalog(a),
         "theme.load" => crate::theme::load(a),
         "vsix.install" => crate::vsix::install(a),
+        "rpc.start" => crate::rpc::start(a),
+        "rpc.connect" => crate::rpc::connect(a),
+        "rpc.send" => crate::rpc::send(a),
+        "rpc.stop" => crate::rpc::stop(a),
+        "env.login" => crate::rpc::login_env(a),
+        "jsonc.parse" => crate::jsonc::parse(crate::ffi::arg_str(a, "text")?),
         _ => Err(format!("unknown method '{method}'")),
     }
 }
@@ -117,6 +123,21 @@ pub unsafe extern "C" fn utopia_highlight(
             Box::into_raw(boxed) as *mut u32
         }
         _ => std::ptr::null_mut(),
+    }
+}
+
+/// Sets the function that receives events from helper programs (language
+/// servers, debug adapters, the extension host). It is called on background
+/// threads with NUL-terminated JSON that is valid only during the call.
+#[no_mangle]
+pub extern "C" fn utopia_set_event_handler(handler: Option<extern "C" fn(*const c_char)>) {
+    match handler {
+        Some(f) => crate::rpc::set_sink(Some(Box::new(move |event| {
+            if let Ok(text) = CString::new(event.to_string()) {
+                f(text.as_ptr());
+            }
+        }))),
+        None => crate::rpc::set_sink(None),
     }
 }
 

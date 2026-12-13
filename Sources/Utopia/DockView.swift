@@ -129,6 +129,13 @@ protocol DockHost: AnyObject {
     func requestClose(_ refs: [PaneRef])
     func dockChanged()
     func addTabMenuItems(for ref: PaneRef, to menu: NSMenu)
+    /// A pane drag is starting: every dock of the workspace shows where it could land.
+    func beginPaneDrag()
+    /// The drag ended at a point on screen; `dropped` says whether a dock took the pane.
+    func endPaneDrag(_ ref: PaneRef, from source: DockView, at screenPoint: NSPoint, dropped: Bool)
+    /// A pane was dropped into a different dock from the one it came from.
+    func paneMoved(from source: DockView, to target: DockView)
+    func moveToNewWindow(_ ref: PaneRef)
 }
 
 /// The pane being dragged, while a drag is under way.
@@ -137,6 +144,7 @@ enum DockDrag {
     static var sourceGroupID: String?
     static var source: TabButton?
     static weak var dock: DockView?
+    static var dropped = false
 }
 
 // MARK: - Dock view
@@ -322,16 +330,14 @@ final class DockView: FlippedView {
     func endDrag() {
         overlay?.removeFromSuperview()
         overlay = nil
-        DockDrag.ref = nil
-        DockDrag.sourceGroupID = nil
-        DockDrag.source = nil
     }
 
     func dropTarget(at p: NSPoint) -> (DropTarget, NSRect)? {
         guard DockDrag.ref != nil else { return nil }
         let b = bounds
         let all = model.groups
-        let lonePane = all.count == 1 && all[0].tabs.count == 1
+        // Docking the only pane of this dock against its own edge would change nothing.
+        let lonePane = DockDrag.dock === self && all.count == 1 && all[0].tabs.count == 1
         let band: CGFloat = 16
         if !lonePane {
             let share: CGFloat = 0.24
@@ -378,6 +384,16 @@ final class DockView: FlippedView {
 
     func performDrop(_ target: DropTarget) {
         guard let ref = DockDrag.ref else { return }
+        // A pane arriving from another window leaves that window's layout first.
+        let source = DockDrag.dock
+        if let source, source !== self, source.model.contains(ref) {
+            source.model.remove(ref)
+            source.rebuild()
+        }
+        DockDrag.dropped = true
+        defer {
+            if let source, source !== self { host?.paneMoved(from: source, to: self) }
+        }
         switch target {
         case .center(let id): model.move(ref, toGroup: id)
         case .tab(let id, let index): model.move(ref, toGroup: id, at: index)
@@ -665,6 +681,7 @@ final class DockTabBar: FlippedView {
         menu.addSeparator()
         menu.add("Split Right") { dock.splitActive(.right) }.isEnabled = node.tabs.count > 1
         menu.add("Split Down") { dock.splitActive(.bottom) }.isEnabled = node.tabs.count > 1
+        menu.add("Move to New Window") { dock.host?.moveToNewWindow(ref) }
         dock.host?.addTabMenuItems(for: ref, to: menu)
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
@@ -823,7 +840,8 @@ final class TabButton: NSView, NSDraggingSource {
         DockDrag.sourceGroupID = groupID
         DockDrag.source = self
         DockDrag.dock = dock
-        dock.beginDrag()
+        DockDrag.dropped = false
+        if let host = dock.host { host.beginPaneDrag() } else { dock.beginDrag() }
         let session = beginDraggingSession(with: [dragItem], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
     }
@@ -836,11 +854,18 @@ final class TabButton: NSView, NSDraggingSource {
         // The drop may have rebuilt the tab bar this button belonged to, so the
         // dock is remembered separately.
         let dock = DockDrag.dock
+        let ref = self.ref
+        let dropped = DockDrag.dropped || operation != []
         DispatchQueue.main.async {
-            dock?.endDrag()
+            if let dock, let host = dock.host {
+                host.endPaneDrag(ref, from: dock, at: screenPoint, dropped: dropped)
+            } else {
+                dock?.endDrag()
+            }
             DockDrag.ref = nil
             DockDrag.sourceGroupID = nil
             DockDrag.source = nil
+            DockDrag.dock = nil
         }
     }
 }

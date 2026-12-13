@@ -13,6 +13,11 @@ class TerminalPane: Pane {
     private var shellTitle: String?
     /// Text waiting to be typed once the program is ready for it.
     var queued: [String] = []
+    /// A name given by whoever asked for the terminal (an extension, a debugger).
+    var fixedTitle: String?
+    /// A program to run in place of the login shell.
+    var customLaunch: (executable: String, args: [String])?
+    var extraEnvironment: [String: String] = [:]
 
     override init(workspace: WorkspaceController, ref: PaneRef) {
         terminal = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
@@ -35,13 +40,24 @@ class TerminalPane: Pane {
     }
 
     override var view: NSView { container }
-    override var title: String { shellTitle ?? ref.defaultTitle }
+    override var title: String { fixedTitle ?? shellTitle ?? ref.defaultTitle }
     override func focus() { view.window?.makeFirstResponder(terminal) }
 
     var shell: String { ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh" }
 
     /// The program and arguments this pane runs.
-    var launch: (executable: String, args: [String]) { (shell, ["-l"]) }
+    var launch: (executable: String, args: [String]) { customLaunch ?? (shell, ["-l"]) }
+
+    /// Types text once the shell has had a moment to start.
+    func typeWhenReady(_ text: String) {
+        start()
+        let wait = max(0, 1.2 - Date().timeIntervalSince(startedAt ?? Date()))
+        if wait == 0 {
+            type(text)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.type(text) }
+        }
+    }
 
     /// What to do when the program ends. A plain terminal closes its tab.
     func ended(exitCode: Int32?) {
@@ -73,6 +89,7 @@ class TerminalPane: Pane {
         var environment = Terminal.getEnvironmentVariables(termName: "xterm-256color")
         environment.append("SHELL=\(shell)")
         environment.append("TERM_PROGRAM=Utopia")
+        for (key, value) in extraEnvironment { environment.append("\(key)=\(value)") }
         let (executable, args) = launch
         terminal.startProcess(executable: executable, args: args, environment: environment,
                               execName: nil, currentDirectory: directory ?? workspace.path)

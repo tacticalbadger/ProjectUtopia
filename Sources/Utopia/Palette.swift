@@ -26,6 +26,8 @@ final class PaletteController: NSObject, NSTextFieldDelegate, NSTableViewDataSou
     private let separator = FlippedView()
     private var items: [PaletteItem] = []
     private var provider: ((String) -> [PaletteItem])?
+    private var search: ((String, @escaping ([PaletteItem]) -> Void) -> Void)?
+    private var searchStamp = 0
     private var onCancel: (() -> Void)?
     private weak var previousResponder: NSResponder?
     private static let rowHeight: CGFloat = 30
@@ -91,12 +93,22 @@ final class PaletteController: NSObject, NSTextFieldDelegate, NSTableViewDataSou
         field.currentEditor()?.selectedRange = NSRange(location: (initial as NSString).length, length: 0)
     }
 
+    /// As `show`, for lists that take time to find: `search` is given what is
+    /// typed and calls back with the items when it has them.
+    func showAsync(in host: NSView, placeholder: String, search: @escaping (String, @escaping ([PaletteItem]) -> Void) -> Void) {
+        show(in: host, placeholder: placeholder) { _ in [] }
+        self.search = search
+        refresh()
+    }
+
     func dismiss(cancelled: Bool) {
         guard let back = backdrop else { return }
         let window = back.window
         backdrop = nil
         back.removeFromSuperview()
         provider = nil
+        search = nil
+        searchStamp += 1
         items = []
         let cancel = onCancel
         onCancel = nil
@@ -114,6 +126,18 @@ final class PaletteController: NSObject, NSTextFieldDelegate, NSTableViewDataSou
     }
 
     private func refresh() {
+        if let search {
+            searchStamp += 1
+            let stamp = searchStamp
+            search(field.stringValue) { [weak self] found in
+                guard let self, self.searchStamp == stamp, self.isVisible else { return }
+                self.items = found
+                self.table.reloadData()
+                if !found.isEmpty { self.table.selectRowIndexes([0], byExtendingSelection: false) }
+                self.layout()
+            }
+            return
+        }
         items = provider?(field.stringValue) ?? []
         table.reloadData()
         if !items.isEmpty {

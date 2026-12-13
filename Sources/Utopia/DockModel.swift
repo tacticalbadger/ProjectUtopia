@@ -2,6 +2,7 @@ import Foundation
 
 enum PaneKind: String, Codable {
     case explorer, search, sourceControl, gitGraph, terminal, claude, editor, diff, settings, extensions
+    case keys, problems, output, debug
 }
 
 /// Names one pane. Tool panes have one instance per workspace; editors are
@@ -31,6 +32,10 @@ struct PaneRef: Codable, Hashable {
         case .diff: return (id.components(separatedBy: "\u{1f}").last ?? id).lastPathComponent
         case .settings: return "Settings"
         case .extensions: return "Extensions"
+        case .keys: return "Keyboard Shortcuts"
+        case .problems: return "Problems"
+        case .output: return "Output"
+        case .debug: return "Debug"
         }
     }
 
@@ -46,6 +51,10 @@ struct PaneRef: Codable, Hashable {
         case .diff: return "plusminus"
         case .settings: return "gearshape"
         case .extensions: return "puzzlepiece.extension"
+        case .keys: return "keyboard"
+        case .problems: return "exclamationmark.triangle"
+        case .output: return "text.alignleft"
+        case .debug: return "ladybug"
         }
     }
 }
