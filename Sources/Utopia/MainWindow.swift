@@ -81,6 +81,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         center.addObserver(self, selector: #selector(themeChanged), name: .themeChanged, object: nil)
         center.addObserver(self, selector: #selector(settingsChanged), name: .settingsChanged, object: nil)
         center.addObserver(self, selector: #selector(extensionsChanged), name: .extensionsChanged, object: nil)
+        center.addObserver(self, selector: #selector(updateChanged), name: .updateChanged, object: nil)
 
         // A click anywhere in a dock, in this window or a pane window, tells
         // that dock which of its groups the user is working in.
@@ -152,6 +153,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Extensions were installed, removed or switched: every open workspace starts afresh with the new set.
+    @objc private func updateChanged() {
+        refreshStatus()
+    }
+
     @objc private func extensionsChanged() {
         loaded.values.forEach { $0.restartExtensions() }
     }
@@ -247,6 +252,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             }
         }
         if let statusMessage { left.append(.init(text: statusMessage, symbol: "hourglass", action: nil)) }
+        if let update = Updater.shared.statusSegment { right.append(update) }
         right.append(.init(text: T.name, symbol: "paintpalette") { [weak self] in self?.showThemePicker() })
         statusBar.left = left
         statusBar.right = right
@@ -1125,6 +1131,26 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 task.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", arg]
                 try? task.run()
                 task.waitUntilExit()
+            case "update":
+                // "update:check" looks quietly, "update:ask" as Check for Updates
+                // does, "update:install" restarts into a downloaded version.
+                switch arg {
+                case "check": Updater.shared.check(asked: false)
+                case "ask": Updater.shared.check(asked: true)
+                case "install": Updater.shared.restartToInstall()
+                default: NSLog("%@", "Utopia: update state: \(Updater.shared.stateForLog)")
+                }
+            case "scrollend":
+                // Scrolls the active pane's first scrolling area to its end.
+                func scroller(in view: NSView) -> NSScrollView? {
+                    if let found = view as? NSScrollView { return found }
+                    for child in view.subviews { if let found = scroller(in: child) { return found } }
+                    return nil
+                }
+                if let ws = current, let ref = ws.activeDock.activePane,
+                   let scroll = scroller(in: ws.paneView(for: ref)), let document = scroll.documentView {
+                    document.scroll(NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentSize.height)))
+                }
             case "wait": delay = Double(arg) ?? 1
             case "snapshot": snapshot(to: arg)
             case "quit":

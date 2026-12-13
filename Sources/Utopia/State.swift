@@ -44,6 +44,8 @@ struct Settings: Codable {
     /// Where node is, for running extensions. Empty means look on the PATH.
     var nodePath = ""
     var formatOnSave = false
+    /// Look for a new version once a day, download it and install it on quitting.
+    var autoUpdate = true
 }
 
 /// A pane window that was pulled out of the main window.

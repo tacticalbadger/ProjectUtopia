@@ -46,6 +46,7 @@ pub fn dispatch(method: &str, a: &Value) -> CallResult {
         "rpc.send" => crate::rpc::send(a),
         "rpc.stop" => crate::rpc::stop(a),
         "env.login" => crate::rpc::login_env(a),
+        "update.offer" => crate::update::offer(a),
         "jsonc.parse" => crate::jsonc::parse(crate::ffi::arg_str(a, "text")?),
         _ => Err(format!("unknown method '{method}'")),
     }

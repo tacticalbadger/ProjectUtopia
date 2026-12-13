@@ -34,6 +34,8 @@ What makes it different from the editors it borrows from:
   workspace folder. `⌥⌘K` sends it the current selection as `@file#L1-9`.
 - **Every shortcut is yours.** The Keyboard Shortcuts pane lists every
   command; press the keys you want for it.
+- **It keeps itself up to date.** Utopia finds new versions among this
+  repository's releases, and installs one when you quit.
 
 ## Building
 
@@ -46,9 +48,14 @@ You need the Xcode Command Line Tools and Rust (`rustup`).
 
 The top of `scripts/build.sh` says how to give it your notary credentials.
 
-The Rust core has its own tests:
+There are three sets of tests:
 
-    cargo test --manifest-path core/Cargo.toml
+    cargo test --manifest-path core/Cargo.toml   # the Rust core
+    swift run UtopiaChecks                       # the checks made on a downloaded update
+    scripts/test-update-install.sh               # the script that puts an update in place
+
+`UtopiaChecks` is a plain program, not a Swift test target: the Command Line
+Tools alone do not build Swift's test targets reliably.
 
 ## Layout of the code
 
@@ -56,9 +63,11 @@ The Rust core has its own tests:
 | --- | --- |
 | `core/` | The Rust core: file listing, the file index and fuzzy matching, search, git (by running your own `git`), the commit-graph layout, syntax highlighting, themes, unpacking extensions, and running helper programs (language servers, debug adapters, the extension host) and carrying their messages. |
 | `Sources/CUtopiaCore/` | The C header through which Swift calls the core. |
-| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions; `Debugger` is debugging; `Keymap` is shortcuts. |
+| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. |
+| `Sources/UtopiaUpdate/` | The checks made on a downloaded update: its checksum, its code signature, and where the app sits. `Sources/UtopiaChecks/` tests them. |
 | `Resources/exthost/` | The extension host: a Node program that gives extensions the `vscode` API. `types.js` is the API's value types; `host.js` is everything else. |
-| `scripts/` | The build script and the icon generator. |
+| `Resources/update/` | `install.sh`, which swaps a new version into place once the app has quit. |
+| `scripts/` | The build script, the icon generator and the installer's test. |
 
 Settings and the workspace list are kept in
 `~/Library/Application Support/Utopia/state.json`. Settings for language
@@ -107,6 +116,45 @@ it finds in `target/debug` and `.build/debug`.
 macOS asks for your password before a program may be debugged with `lldb`,
 unless developer mode is on (`sudo DevToolsSecurity -enable`).
 
+## Updates
+
+Once a day, and when you choose **Utopia › Check for Updates…**, Utopia reads
+the newest release of the GitHub repository it was built from. A newer one is
+downloaded in the background; the status bar then offers to restart, and
+quitting installs it either way. Settings has the switch that turns the daily
+check off.
+
+A download is installed only when all of these hold:
+
+- its checksum is the one GitHub lists for it;
+- it is the version its release names;
+- it is signed with a Developer ID certificate of the same team that signed
+  the copy doing the updating, and no file has changed since;
+- Apple has notarized it.
+
+So a copy built with plain `scripts/build.sh`, which is signed for one Mac
+only, does not update itself. Nor does a copy that macOS is running from a
+temporary place because it was never moved out of the folder it was
+downloaded to, or one in a folder your account cannot change; Utopia says
+which, and why. What the updater did is noted in
+`~/Library/Application Support/Utopia/Updates/update.log`.
+
+**A private repository.** GitHub does not show a private repository's releases
+to strangers. Utopia then asks GitHub's command-line tool, `gh`, and so uses
+your own sign-in (`gh auth login`). On a Mac without that, the check reports
+that it could not reach the releases.
+
+**Publishing a release.** Copies in use look for a release that is not a
+draft or pre-release, tagged `vX.Y.Z` with a higher version than their own,
+holding the notarized app as `Utopia-X.Y.Z-mac.zip`:
+
+    scripts/build.sh --notarize
+    ditto -c -k --keepParent build/Utopia.app build/Utopia-X.Y.Z-mac.zip
+    gh release create vX.Y.Z build/Utopia-X.Y.Z-mac.zip --title "Utopia X.Y.Z"
+
+`UTOPIA_UPDATE_REPO=owner/name` at build time points a build at another
+repository's releases.
+
 ## Keyboard
 
 Every shortcut can be changed in the Keyboard Shortcuts pane (`⌥⌘,`).
@@ -149,3 +197,9 @@ out after launch — for example
 `UTOPIA_SUPPORT_DIR` points the run at its own settings folder so that it
 leaves yours alone. The steps are listed in `runScript` in
 `Sources/Utopia/MainWindow.swift`.
+
+To try the updater, build an "older" copy with
+`UTOPIA_VERSION=0.0.1 scripts/build.sh --release`, and run it with the steps
+`update:ask;wait:30;quit`. `UTOPIA_UPDATE_FEED` names a file holding a release
+as GitHub's API describes it, to use in place of GitHub; a download from it
+must still pass every check above.

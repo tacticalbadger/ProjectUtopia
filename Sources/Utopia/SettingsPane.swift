@@ -7,6 +7,7 @@ final class SettingsModel: ObservableObject {
     @Published var themes: [ThemeInfo] = ThemeManager.shared.catalog
     @Published var revision = 0
     @Published var filter = ""
+    @Published var updateSummary = Updater.shared.summary
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -17,6 +18,9 @@ final class SettingsModel: ObservableObject {
         })
         observers.append(center.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
             self?.settings = AppState.shared.settings
+        })
+        observers.append(center.addObserver(forName: .updateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.updateSummary = Updater.shared.summary
         })
     }
 
@@ -98,6 +102,7 @@ struct SettingsView: View {
                 editorSection
                 workspaceSection
                 claudeSection
+                updateSection
             }
             .padding(24)
             .frame(maxWidth: 760, alignment: .leading)
@@ -230,6 +235,21 @@ struct SettingsView: View {
                 .font(.system(size: 12, design: .monospaced))
                 .frame(maxWidth: 360)
             Toggle("Start Claude Code as soon as a workspace shows its pane", isOn: model.bind(\.claudeAutoStart))
+        }
+    }
+}
+
+extension SettingsView {
+    fileprivate var updateSection: some View {
+        SettingsSection("Updates", note: "Utopia looks on GitHub for a new version once a day, downloads it in the background and installs it when you quit. It installs a download only if the developer who signed this copy signed it too, and Apple has notarized it.") {
+            Toggle("Keep Utopia up to date automatically", isOn: model.bind(\.autoUpdate))
+            HStack(spacing: 12) {
+                Button("Check Now") { Updater.shared.check(asked: true) }
+                Text(model.updateSummary)
+                    .font(.system(size: 12))
+                    .foregroundColor(.theme(.muted))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

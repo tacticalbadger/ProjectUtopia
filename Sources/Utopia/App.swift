@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = menu
         Keymap.shared.register(menu: menu)
         controller.show()
+        Updater.shared.start()
         // A scripted check run stays in the background instead of taking the keyboard.
         let scripted = ProcessInfo.processInfo.environment["UTOPIA_RUN"] != nil
         if !scripted { NSApp.activate(ignoringOtherApps: true) }
@@ -39,11 +40,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        controller.confirmQuit() ? .terminateNow : .terminateCancel
+        if controller.confirmQuit() { return .terminateNow }
+        Updater.shared.quitCancelled()
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.shutdown()
+        // Last, so that everything is saved before a new version is put in place.
+        Updater.shared.installOnQuit()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -75,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         top("Utopia") { m in
             m.addItem(standard("About Utopia", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+            m.add("Check for Updates…") { Updater.shared.check(asked: true) }
             m.addSeparator()
             m.add("Settings…", key: ",") { c.showPane(.settings) }
             m.add("Keyboard Shortcuts…", key: ",", modifiers: [.command, .option]) { c.showPane(.keys) }

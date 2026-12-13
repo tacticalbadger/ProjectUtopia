@@ -12,4 +12,5 @@ pub mod jsonc;
 pub mod rpc;
 pub mod search;
 pub mod theme;
+pub mod update;
 pub mod vsix;

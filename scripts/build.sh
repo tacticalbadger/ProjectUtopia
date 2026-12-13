@@ -20,6 +20,10 @@
 # Environment:
 #   UTOPIA_SIGN_IDENTITY     the certificate to sign with, when the keychain has several
 #   UTOPIA_NOTARY_PROFILE    the keychain profile's name (default: utopia-notary)
+#   UTOPIA_UPDATE_REPO       the GitHub repository, as owner/name, whose releases the
+#                            app updates itself from (default: this clone's origin)
+#   UTOPIA_VERSION           the version to stamp on the app, for trying the updater
+#                            with an "older" build (default: the one in core/Cargo.toml)
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -45,7 +49,10 @@ for option in "$@"; do
     esac
 done
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+VERSION=${UTOPIA_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)}
+# The app looks for new versions among this repository's releases on GitHub.
+UPDATE_REPO=${UTOPIA_UPDATE_REPO:-$(git remote get-url origin 2>/dev/null \
+    | sed -n -E 's#^(https://github\.com/|git@github\.com:)([^/]+/[^/]+)$#\2#p' | sed 's/\.git$//')}
 BUNDLE_ID="app.utopia.ide"
 APP="build/Utopia.app"
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -86,7 +93,7 @@ step "Building the Rust core"
 cargo build --release --manifest-path core/Cargo.toml
 
 step "Building the app"
-swift build -c release
+swift build -c release --product Utopia
 
 step "Assembling $APP"
 rm -rf "$APP"
@@ -96,6 +103,10 @@ cp .build/release/Utopia "$APP/Contents/MacOS/Utopia"
 # The extension host is a Node program that ships inside the app.
 mkdir -p "$APP/Contents/Resources/exthost"
 cp Resources/exthost/*.js "$APP/Contents/Resources/exthost/"
+
+# The script that puts a downloaded update in place once the app has quit.
+mkdir -p "$APP/Contents/Resources/update"
+cp Resources/update/install.sh "$APP/Contents/Resources/update/"
 
 ICONSET="build/AppIcon.iconset"
 rm -rf "$ICONSET"
@@ -130,6 +141,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <string>${MACOSX_DEPLOYMENT_TARGET}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
+    <key>UtopiaUpdateRepository</key>
+    <string>${UPDATE_REPO}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
