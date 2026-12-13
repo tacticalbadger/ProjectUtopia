@@ -1,0 +1,8 @@
+# Build output
+/build/
+/.build/
+/core/target/
+*.zip
+*.dmg
+.DS_Store
+.swiftpm/
