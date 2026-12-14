@@ -281,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         top("Alliance") { m in
             m.add("Show Alliance") { c.showPane(.alliance) }
+            m.add("Check Ports Now") { AlliancePrime.shared.checkNow() }
             m.addSeparator()
             m.add("Claude on the Worker") { c.showPane(.remoteClaude) }
             m.add("End Claude on the Worker") {

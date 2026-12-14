@@ -128,6 +128,36 @@ line_after() {
     value "$1" "$2" | tr -d '\r' | grep -A1 -F -- "$3" | tail -1
 }
 
+# appears <file> [seconds]: waits for a copy to have written a file.
+appears() {
+    tries=$(( ${2:-20} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        [ -s "$1" ] && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
+# releases <owner/name> <release>...: what GitHub would list for a repository,
+# read by the copies in place of GitHub. A release is a tag, or draft:<tag>
+# for a draft that holds one file, or empty:<tag> for a draft that holds none.
+releases() {
+    file="$WORK/releases/$(echo "$1" | sed 's#/#__#').json"
+    shift
+    mkdir -p "$WORK/releases"
+    list=""
+    for release in "$@"; do
+        case "$release" in
+            draft:*) entry="{\"tag_name\": \"${release#draft:}\", \"draft\": true, \"prerelease\": false, \"assets\": [{\"name\": \"app.zip\"}]}" ;;
+            empty:*) entry="{\"tag_name\": \"${release#empty:}\", \"draft\": true, \"prerelease\": false, \"assets\": []}" ;;
+            *) entry="{\"tag_name\": \"$release\", \"draft\": false, \"prerelease\": false, \"assets\": [{\"name\": \"app.zip\"}]}" ;;
+        esac
+        list="$list${list:+, }$entry"
+    done
+    echo "[$list]" > "$file.new" && mv "$file.new" "$file"
+}
+
 # stop <pid>: ends a copy that was left running on purpose.
 stop() {
     kill "$1" 2>/dev/null
@@ -159,9 +189,11 @@ chmod +x "$WORK/bin/stand-in"
 start() {
     home "$1"
     if [ -n "${3:-}" ]; then
-        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_RUN="$2" "$APP" "$3" >>"$WORK/$1.log" 2>&1 &
+        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_ALLIANCE_RELEASES="$WORK/releases" \
+            UTOPIA_RUN="$2" "$APP" "$3" >>"$WORK/$1.log" 2>&1 &
     else
-        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
+        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_ALLIANCE_RELEASES="$WORK/releases" \
+            UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
     fi
     LAST=$!
     PIDS="$PIDS $LAST"
@@ -356,6 +388,35 @@ counterparts() {
     stop "$worker"
 }
 
+# Where the port stands, read from the two repositories' releases.
+standing() {
+    echo "Where a port stands"
+    D="$WORK/standing"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    releases example/lead v0.6.0
+    releases example/port v0.6.0
+    start worker "alliance:live $D/W;wait:120;quit"
+    worker=$LAST
+    sleep 2
+    start prime "wait:3;alliance:counterpart $PORTDIR;wait:2;alliance:check;wait:2;alliance:dump $D/S1;wait:3;alliance:check;wait:2;alliance:dump $D/S2;capture:$D/bar.png;wait:3;alliance:check;wait:2;alliance:dump $D/S3;wait:3;alliance:check;wait:2;alliance:dump $D/S4;wait:3;alliance:check;wait:2;alliance:dump $D/S5;quit"
+    prime=$LAST
+    appears "$D/S1" && releases example/lead v0.6.1 v0.6.0
+    appears "$D/S2" && releases example/port draft:v0.6.1 v0.6.0
+    appears "$D/S3" && rm -f "$WORK/releases/example__port.json"
+    appears "$D/S4" && echo "this is not a list of releases" > "$WORK/releases/example__port.json"
+    finish "$prime" 60
+    stop "$worker"
+    check "level when both have the same version" is "$D/S1" counterparts.0.standing level
+    check "in the words for the status bar" is "$D/S1" counterparts.0.standingText "Mac 0.6.0: level"
+    check "behind when the lead has a newer release" is "$D/S2" counterparts.0.standing behind
+    check "in words that name both versions" is "$D/S2" counterparts.0.standingText "Mac 0.6.0, Mac 0.6.1: behind"
+    check "a draft with the lead's version is waiting" is "$D/S3" counterparts.0.standing draftWaiting
+    check "unknown when the port's releases cannot be read" is "$D/S4" counterparts.0.standing unknown
+    check "and when what comes back is not a list of releases" is "$D/S5" counterparts.0.standing unknown
+    check "nothing was started on the worker meanwhile" test "$(count "$D/W" terminals)" = 0
+}
+
 fresh() {
     echo "A copy that was never in an alliance"
     D="$WORK/fresh"
@@ -380,6 +441,7 @@ wanted switch_off && switch_off
 wanted fresh && fresh
 wanted hosting && hosting
 wanted counterparts && counterparts
+wanted standing && standing
 
 echo
 if [ "$FAILED" -gt 0 ]; then

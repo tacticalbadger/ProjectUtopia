@@ -166,16 +166,34 @@ struct AllianceView: View {
 
     private func counterpartRow(_ counterpart: CounterpartRecord) -> some View {
         let worker = leading.worker(counterpart.worker)?.name ?? "a worker that was removed"
-        return HStack(spacing: 8) {
-            Text("\(counterpart.workspace.lastPathComponent)  →  \(worker) › \(counterpart.name)")
-                .font(.system(size: 12.5)).foregroundColor(.theme(.fg)).lineLimit(1)
-            Spacer(minLength: 8)
-            Text("By itself").font(.system(size: 11.5)).foregroundColor(.theme(.muted)).fixedSize()
-            Toggle("", isOn: Binding(
-                get: { counterpart.byItself },
-                set: { leading.setByItself($0, workspace: counterpart.workspace) }))
-                .labelsHidden().toggleStyle(.switch).controlSize(.mini)
-            Button("Remove") { leading.clearCounterpart(workspace: counterpart.workspace) }.controlSize(.small).fixedSize()
+        let standing = leading.standings[counterpart.workspace]
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("\(counterpart.workspace.lastPathComponent)  →  \(worker) › \(counterpart.name)")
+                    .font(.system(size: 12.5)).foregroundColor(.theme(.fg)).lineLimit(1)
+                Spacer(minLength: 8)
+                Text("By itself").font(.system(size: 11.5)).foregroundColor(.theme(.muted)).fixedSize()
+                Toggle("", isOn: Binding(
+                    get: { counterpart.byItself },
+                    set: { leading.setByItself($0, workspace: counterpart.workspace) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                Button("Remove") { leading.clearCounterpart(workspace: counterpart.workspace) }.controlSize(.small).fixedSize()
+            }
+            if let standing {
+                Text(leading.text(of: standing, for: counterpart)).font(.system(size: 11.5))
+                    .foregroundColor(.theme(AllianceView.isAsking(standing) ? .warning : .muted))
+                if case .unknown(let why) = standing { note(why) }
+            } else {
+                Text("Reading the releases on GitHub…").font(.system(size: 11.5)).foregroundColor(.theme(.muted))
+            }
+        }
+    }
+
+    /// Whether a standing is one the owner may want to do something about.
+    private static func isAsking(_ standing: Standing) -> Bool {
+        switch standing {
+        case .needsYou, .stopped, .draftWaiting, .unknown: return true
+        case .level, .behind, .working: return false
         }
     }
 

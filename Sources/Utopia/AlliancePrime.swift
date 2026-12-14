@@ -1,5 +1,11 @@
 import AppKit
 import UtopiaAlliance
+import UtopiaUpdate
+
+extension Notification.Name {
+    /// Where a port stands has changed, so the status bar should be drawn again.
+    static let allianceChanged = Notification.Name("utopia.allianceChanged")
+}
 
 /// The prime's role: which workspace goes with which folder on which worker,
 /// and Claude Code in those folders, shown here in the pane "Claude on
@@ -23,6 +29,23 @@ final class AlliancePrime: ObservableObject {
     /// Which pane shows which terminal, and whose terminal it is.
     private var routes: [String: Held] = [:]
 
+    /// Where each workspace's port stands, by the workspace's folder.
+    @Published private(set) var standings: [String: Standing] = [:]
+
+    /// What was last read about one counterpart's two repositories.
+    private struct Reading {
+        let counterpart: CounterpartRecord
+        /// The prime workspace's own repository on GitHub, if its origin is one.
+        let leadRepository: String?
+        let lead: Result<[Release], UpdateError>?
+        let port: Result<[Release], UpdateError>?
+    }
+
+    private var readings: [String: Reading] = [:]
+    private var checking = false
+    private var checkAgain = false
+    private var checkTimer: Timer?
+
     private init() {}
 
     func start() {
@@ -45,7 +68,9 @@ final class AlliancePrime: ObservableObject {
             }
         }
         alliance.whenAllied { [weak self] link, _ in
-            if link != Alliance.primeID { self?.refreshPanes(ofWorker: link) }
+            guard link != Alliance.primeID else { return }
+            self?.refreshPanes(ofWorker: link)
+            self?.checkNow()
         }
         alliance.whenLost { [weak self] link in
             guard link != Alliance.primeID, let self else { return }
@@ -56,6 +81,10 @@ final class AlliancePrime: ObservableObject {
             guard let self else { return [:] }
             return ["counterparts": Alliance.shared.state.counterparts.map(self.described)]
         }
+        // `gh` is found on the PATH a terminal would have, which is known a
+        // moment after launch.
+        Shell.whenReady { [weak self] in self?.checkNow() }
+        checkTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in self?.checkNow() }
     }
 
     private func described(_ counterpart: CounterpartRecord) -> [String: Any] {
@@ -63,7 +92,101 @@ final class AlliancePrime: ObservableObject {
             "workspace": counterpart.workspace, "path": counterpart.path, "byItself": counterpart.byItself,
         ]
         if let repository = counterpart.repository { out["repository"] = repository }
+        if let standing = standings[counterpart.workspace] {
+            out["standing"] = standing.name
+            out["standingText"] = text(of: standing, for: counterpart)
+            if case .unknown(let why) = standing { out["why"] = why }
+        }
         return out
+    }
+
+    // MARK: Where a port stands
+
+    /// Reads the releases of every counterpart's two repositories again.
+    func checkNow() {
+        guard !checking else {
+            checkAgain = true
+            return
+        }
+        let counterparts = Alliance.shared.state.counterparts
+        guard !counterparts.isEmpty else {
+            readings = [:]
+            settle()
+            return
+        }
+        checking = true
+        Core.background { [weak self] in
+            // A repository that several counterparts share is read once.
+            var lists: [String: Result<[Release], UpdateError>] = [:]
+            func releases(of repository: String) -> Result<[Release], UpdateError> {
+                if let known = lists[repository] { return known }
+                let read = GitHubReleases.read(repository)
+                lists[repository] = read
+                return read
+            }
+            var read: [String: Reading] = [:]
+            for counterpart in counterparts {
+                // The lead's repository is this workspace's origin, read as a worker reads its own.
+                let origin = Git.runSync(counterpart.workspace, ["remote", "get-url", "origin"])
+                let lead = origin.ok ? RunRules.repository(fromRemote: origin.out) : nil
+                read[counterpart.workspace] = Reading(
+                    counterpart: counterpart, leadRepository: lead,
+                    lead: lead.map(releases(of:)), port: counterpart.repository.map(releases(of:)))
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.readings = read
+                self.checking = false
+                self.settle()
+                if self.checkAgain {
+                    self.checkAgain = false
+                    self.checkNow()
+                }
+            }
+        }
+    }
+
+    /// Works out every standing from what was last read, and says so.
+    private func settle() {
+        var next: [String: Standing] = [:]
+        for counterpart in Alliance.shared.state.counterparts {
+            // What was read about a counterpart that has since changed does not count.
+            guard let reading = readings[counterpart.workspace], reading.counterpart.path == counterpart.path,
+                  reading.counterpart.worker == counterpart.worker else { continue }
+            next[counterpart.workspace] = standing(from: reading, run: nil)
+        }
+        if next != standings { standings = next }
+        NotificationCenter.default.post(name: .allianceChanged, object: nil)
+    }
+
+    private func standing(from reading: Reading, run: RunView?) -> Standing {
+        guard let lead = reading.lead else {
+            return .unknown("This workspace's origin is not a repository on GitHub.")
+        }
+        guard let port = reading.port else {
+            return .unknown("The counterpart's origin is not a repository on GitHub.")
+        }
+        switch (lead, port) {
+        case (.failure(let problem), _), (_, .failure(let problem)): return .unknown(problem.message)
+        case (.success(let leads), .success(let ports)): return Standing.of(lead: leads, port: ports, run: run)
+        }
+    }
+
+    /// A system as a person names it.
+    static func spoken(_ system: String) -> String {
+        system == "macOS" ? "Mac" : system
+    }
+
+    /// The words for a standing: "Windows 0.6.0, Mac 0.6.1: behind".
+    func text(of standing: Standing, for counterpart: CounterpartRecord) -> String {
+        let system = worker(counterpart.worker).map { AlliancePrime.spoken($0.system) } ?? "The port"
+        return standing.text(portSystem: system, leadSystem: "Mac")
+    }
+
+    /// What the status bar says about a workspace's port, if it has one.
+    func statusSegment(for workspace: String, onClick: @escaping () -> Void) -> StatusBarView.Segment? {
+        guard let counterpart = counterpart(of: workspace), let standing = standings[workspace] else { return nil }
+        return .init(text: text(of: standing, for: counterpart), symbol: "link", action: onClick)
     }
 
     // MARK: Counterparts
@@ -172,6 +295,8 @@ final class AlliancePrime: ObservableObject {
     /// A workspace's counterpart is not what it was: its pane looks again.
     private func changed(_ workspace: String) {
         objectWillChange.send()
+        settle()
+        checkNow()
         if let pane = panes[workspace]?.pane {
             routes = routes.filter { $0.value.pane !== pane }
             if pane.showing != .nothing { attach(workspace: workspace, to: pane) }

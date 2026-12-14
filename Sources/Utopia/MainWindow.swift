@@ -83,6 +83,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         center.addObserver(self, selector: #selector(settingsChanged), name: .settingsChanged, object: nil)
         center.addObserver(self, selector: #selector(extensionsChanged), name: .extensionsChanged, object: nil)
         center.addObserver(self, selector: #selector(updateChanged), name: .updateChanged, object: nil)
+        center.addObserver(self, selector: #selector(updateChanged), name: .allianceChanged, object: nil)
 
         // A click anywhere in a dock, in this window or a pane window, tells
         // that dock which of its groups the user is working in.
@@ -214,6 +215,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 })
             } else {
                 left.append(.init(text: "No repository", symbol: "folder", action: nil))
+            }
+            // Where this workspace's port on a worker stands.
+            if let port = AlliancePrime.shared.statusSegment(for: ws.path, onClick: { [weak self] in self?.showPane(.alliance) }) {
+                left.append(port)
             }
             if let editor = ws.activeEditor {
                 let p = editor.cursorPosition

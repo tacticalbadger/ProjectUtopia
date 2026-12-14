@@ -122,6 +122,19 @@ public enum Standing: Equatable {
         return .behind(port: ports?.text, lead: leads.text)
     }
 
+    /// One word for each, for checks to read.
+    public var name: String {
+        switch self {
+        case .level: return "level"
+        case .behind: return "behind"
+        case .working: return "working"
+        case .needsYou: return "needsYou"
+        case .draftWaiting: return "draftWaiting"
+        case .stopped: return "stopped"
+        case .unknown: return "unknown"
+        }
+    }
+
     /// The words for the status bar and the Alliance pane. The systems are
     /// named as a person would: "Windows", "Mac".
     public func text(portSystem: String, leadSystem: String) -> String {

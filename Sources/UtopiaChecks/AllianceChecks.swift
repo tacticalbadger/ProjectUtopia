@@ -131,6 +131,11 @@ func allianceChecks() {
         try expectEqual(Standing.unknown("why").text(portSystem: "Linux", leadSystem: "Mac"), "Linux: unknown")
     }
 
+    check("each standing has a name for checks to read") {
+        let all: [Standing] = [.level("1"), .behind(port: nil, lead: "1"), .working, .needsYou, .draftWaiting("1"), .stopped, .unknown("why")]
+        try expectEqual(all.map(\.name), ["level", "behind", "working", "needsYou", "draftWaiting", "stopped", "unknown"])
+    }
+
     check("releases are read as GitHub lists them") {
         let listed = """
             [{"tag_name": "v0.6.1", "draft": true, "prerelease": false, "name": "x",

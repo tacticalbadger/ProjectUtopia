@@ -218,14 +218,16 @@ final class Updater {
             throw UpdateError("GitHub does not show the releases of \(repository) to the public (it answered \(reply.status)). "
                 + "If that repository is private, install GitHub's command-line tool and sign in with “gh auth login”. Utopia then uses your sign-in to fetch updates.")
         }
-        let listed = Self.tool(gh, ["api", "repos/\(repository)/releases/latest"], environment: cliEnvironment)
+        let listed = Self.tool(gh, ["api", "repos/\(repository)/releases/latest"], environment: Self.cliEnvironment)
         guard listed.status == 0 else {
             throw UpdateError("GitHub does not show the releases of \(repository) to the public, and “gh” could not read them either: \(Self.firstLine(listed.errors))")
         }
         return (listed.output, .cli(gh))
     }
 
-    private var cliEnvironment: [String: String] {
+    /// What `gh` is run with: the login shell's environment, and nothing that
+    /// would make it stop to ask.
+    static var cliEnvironment: [String: String] {
         var environment = Shell.environment
         environment["GH_PROMPT_DISABLED"] = "1"
         environment["GH_NO_UPDATE_NOTIFIER"] = "1"
@@ -300,7 +302,7 @@ final class Updater {
         case .cli(let gh):
             guard let repository, let tag = offer.tag else { throw UpdateError("The release gave no tag to download.") }
             let got = Self.tool(gh, ["release", "download", tag, "--repo", repository, "--pattern", asset.name, "--dir", downloads, "--clobber"],
-                                environment: cliEnvironment)
+                                environment: Self.cliEnvironment)
             guard got.status == 0 else {
                 throw UpdateError("“gh” could not download \(asset.name): \(Self.firstLine(got.errors))")
             }
@@ -577,8 +579,10 @@ final class Updater {
         if let failure = failure.value { throw UpdateError("The download failed: \(failure).") }
     }
 
-    /// Runs a program and waits for it.
-    private static func tool(_ path: String, _ arguments: [String], environment: [String: String]? = nil) -> (status: Int32, output: String, errors: String) {
+    /// Runs a program and waits for it. With `timeout`, a program that has
+    /// not finished after that many seconds is ended.
+    static func tool(_ path: String, _ arguments: [String], environment: [String: String]? = nil,
+                     timeout: TimeInterval? = nil) -> (status: Int32, output: String, errors: String) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = arguments
@@ -589,6 +593,11 @@ final class Updater {
         task.standardOutput = output
         task.standardError = errors
         do { try task.run() } catch { return (-1, "", error.localizedDescription) }
+        if let timeout {
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if task.isRunning { task.terminate() }
+            }
+        }
         // Both pipes are read at once, so a talkative program cannot stall.
         let said = Box(Data())
         let reading = DispatchGroup()

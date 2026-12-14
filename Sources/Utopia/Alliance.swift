@@ -583,6 +583,7 @@ extension MainWindowController {
             try? Data(fed).write(to: URL(fileURLWithPath: argument), options: .atomic)
         case "end":
             if let ws = current { AlliancePrime.shared.end(workspace: ws.path) }
+        case "check": AlliancePrime.shared.checkNow()
         default: NSLog("%@", "Utopia: unknown alliance step \(step)")
         }
     }
