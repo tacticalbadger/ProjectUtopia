@@ -505,6 +505,9 @@ extension MainWindowController {
     private func writeAllianceDump(to file: String) {
         var dump = Alliance.shared.dump()
         if let showing = paneShowing { dump["showing"] = showing }
+        if let ws = current, let pane = AlliancePrime.shared.pane(of: ws.path) {
+            dump["pane"] = ["state": pane.showing.name]
+        }
         if !scriptReplies.isEmpty { dump["replies"] = scriptReplies }
         let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
         if let data = try? JSONSerialization.data(withJSONObject: dump, options: options) {
@@ -551,6 +554,35 @@ extension MainWindowController {
                 self?.writeAllianceDump(to: argument)
             }
         case "ask": allianceAsk(argument)
+        case "counterpart":
+            // `counterpart <folder on the worker>`, for the current workspace and the first worker.
+            guard let ws = current, let worker = alliance.state.workers.first else { return }
+            AlliancePrime.shared.remoteWorkspaces(of: worker.id) { result in
+                guard let remote = (try? result.get())?.first(where: { $0.path == argument }) else {
+                    NSLog("%@", "Utopia: the worker does not list \(argument)")
+                    return
+                }
+                AlliancePrime.shared.setCounterpart(workspace: ws.path, worker: worker.id, remote: remote) { problem in
+                    if let problem { NSLog("%@", "Utopia: no counterpart: \(problem)") }
+                }
+            }
+        case "byitself":
+            if let ws = current { AlliancePrime.shared.setByItself(argument == "on", workspace: ws.path) }
+        case "open":
+            // Shows the pane and presses its button.
+            guard let ws = current else { return }
+            ws.showTool(.remoteClaude)
+            if let pane = AlliancePrime.shared.pane(of: ws.path) {
+                AlliancePrime.shared.open(workspace: ws.path, instruction: nil, in: pane)
+            }
+        case "type":
+            if let ws = current { AlliancePrime.shared.pane(of: ws.path)?.typed(Array(argument.utf8)[...]) }
+        case "text":
+            // What the pane has been given to draw.
+            let fed = current.flatMap { AlliancePrime.shared.pane(of: $0.path)?.fed } ?? []
+            try? Data(fed).write(to: URL(fileURLWithPath: argument), options: .atomic)
+        case "end":
+            if let ws = current { AlliancePrime.shared.end(workspace: ws.path) }
         default: NSLog("%@", "Utopia: unknown alliance step \(step)")
         }
     }

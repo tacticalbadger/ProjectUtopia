@@ -7,6 +7,8 @@ import UtopiaAlliance
 final class AlliancePaneModel: ObservableObject {
     @Published var addresses: [String: String] = [:]
     @Published var revision = 0
+    /// The workspace the pane is in, which a counterpart can be added for.
+    weak var workspace: WorkspaceController?
     private var observer: NSObjectProtocol?
 
     init() {
@@ -24,6 +26,7 @@ struct AllianceView: View {
     @ObservedObject var alliance: Alliance
     @ObservedObject var pane: AlliancePaneModel
     @ObservedObject var hosting = AllianceWorker.shared
+    @ObservedObject var leading = AlliancePrime.shared
 
     private var role: AllianceState.Role { alliance.state.role }
 
@@ -142,26 +145,66 @@ struct AllianceView: View {
             addWorker
         }
         if let request = alliance.request, !request.incoming { asking(request) }
+        box {
+            label("Counterparts")
+            if alliance.state.counterparts.isEmpty {
+                note("A counterpart is the folder on a worker that matches a workspace here: the same app, for the worker's system.")
+            }
+            ForEach(alliance.state.counterparts, id: \.workspace) { counterpart in
+                counterpartRow(counterpart)
+            }
+            if let workspace = pane.workspace {
+                Button(leading.counterpart(of: workspace.path) == nil
+                       ? "Add a Counterpart for \(workspace.name)…" : "Change the Counterpart of \(workspace.name)…") {
+                    AllianceActions.chooseCounterpart(for: workspace)
+                }
+                .disabled(alliance.connected.isEmpty)
+            }
+        }
+        note("To make this Mac a worker instead, remove its workers first. A machine is a prime or a worker, one at a time.")
+    }
+
+    private func counterpartRow(_ counterpart: CounterpartRecord) -> some View {
+        let worker = leading.worker(counterpart.worker)?.name ?? "a worker that was removed"
+        return HStack(spacing: 8) {
+            Text("\(counterpart.workspace.lastPathComponent)  →  \(worker) › \(counterpart.name)")
+                .font(.system(size: 12.5)).foregroundColor(.theme(.fg)).lineLimit(1)
+            Spacer(minLength: 8)
+            Text("By itself").font(.system(size: 11.5)).foregroundColor(.theme(.muted)).fixedSize()
+            Toggle("", isOn: Binding(
+                get: { counterpart.byItself },
+                set: { leading.setByItself($0, workspace: counterpart.workspace) }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+            Button("Remove") { leading.clearCounterpart(workspace: counterpart.workspace) }.controlSize(.small).fixedSize()
+        }
     }
 
     private func workerRow(_ worker: WorkerRecord) -> some View {
         let isConnected = alliance.connected.contains(worker.id)
-        return HStack(spacing: 8) {
-            Circle().fill(Color.theme(isConnected ? .added : .muted)).frame(width: 8, height: 8)
-            Text(worker.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg)).lineLimit(1)
-            Text(isConnected ? "connected" : "not reachable").font(.system(size: 11.5))
-                .foregroundColor(.theme(isConnected ? .muted : .warning))
-            Text("\(worker.system), Utopia \(worker.version)").font(.system(size: 11.5)).foregroundColor(.theme(.muted)).lineLimit(1)
-            Spacer(minLength: 8)
-            TextField("name or address", text: Binding(
-                get: { pane.addresses[worker.id] ?? worker.address },
-                set: { pane.addresses[worker.id] = $0 }))
-                .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 170)
-                .onSubmit {
-                    if let typed = pane.addresses[worker.id] { alliance.setAddress(typed, ofWorker: worker.id) }
-                    pane.addresses[worker.id] = nil
-                }
-            Button("Remove") { AllianceActions.remove(worker) }.controlSize(.small)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Circle().fill(Color.theme(isConnected ? .added : .muted)).frame(width: 8, height: 8)
+                Text(worker.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg)).lineLimit(1)
+                Text(isConnected ? "connected" : "not reachable").font(.system(size: 11.5))
+                    .foregroundColor(.theme(isConnected ? .muted : .warning)).fixedSize()
+                Spacer(minLength: 8)
+                Button("Remove") { AllianceActions.remove(worker) }.controlSize(.small).fixedSize()
+            }
+            HStack(spacing: 8) {
+                Text("\(worker.system), Utopia \(worker.version)").font(.system(size: 11.5)).foregroundColor(.theme(.muted))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("at").font(.system(size: 11.5)).foregroundColor(.theme(.muted))
+                TextField("name or address", text: Binding(
+                    get: { pane.addresses[worker.id] ?? worker.address },
+                    set: { pane.addresses[worker.id] = $0 }))
+                    .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 170)
+                    .onSubmit {
+                        if let typed = pane.addresses[worker.id] { alliance.setAddress(typed, ofWorker: worker.id) }
+                        pane.addresses[worker.id] = nil
+                    }
+            }
+            .padding(.leading, 16)
         }
     }
 
@@ -195,6 +238,9 @@ struct AllianceView: View {
                 }
             } else if alliance.request == nil {
                 note("Waiting for a prime to ask. On the prime, choose “Add a Worker…” and name this Mac.")
+            }
+            if alliance.state.prime != nil || alliance.state.accepting {
+                note("To make this Mac a prime instead, switch this off and leave the alliance first.")
             }
             if !alliance.state.hosted.isEmpty {
                 note("Counterparts here: " + alliance.state.hosted.map(hosting.name(of:)).joined(separator: ", "))
@@ -239,7 +285,40 @@ enum AllianceActions {
         let detail = "This Mac forgets \(worker.name) and its counterparts. To end the alliance on \(worker.name) as well, "
             + "choose Leave the Alliance there."
         guard Dialog.confirm("Remove \(worker.name)?", detail, button: "Remove", destructive: true) else { return }
-        Alliance.shared.removeWorker(worker.id)
+        AlliancePrime.shared.removeWorker(worker.id)
+    }
+
+    /// Lists the folders the connected workers offer, to pick the one that
+    /// matches a workspace here.
+    static func chooseCounterpart(for workspace: WorkspaceController) {
+        let prime = AlliancePrime.shared
+        let workers = Alliance.shared.state.workers.filter { Alliance.shared.connected.contains($0.id) }
+        guard !workers.isEmpty else {
+            Dialog.error("No worker is connected", "A counterpart is chosen from the folders a worker has open in Utopia.")
+            return
+        }
+        var items: [PaletteItem] = []
+        var waiting = workers.count
+        for worker in workers {
+            prime.remoteWorkspaces(of: worker.id) { [weak workspace] result in
+                for remote in (try? result.get()) ?? [] {
+                    let title = Alliance.plain(remote.name, or: remote.path.lastPathComponent)
+                    items.append(PaletteItem(title: title, subtitle: "\(worker.name) › \(Alliance.plain(remote.path, limit: 200))", symbol: "link") {
+                        guard let workspace else { return }
+                        prime.setCounterpart(workspace: workspace.path, worker: worker.id, remote: remote) { problem in
+                            if let problem { Dialog.error("That folder could not be made the counterpart", problem) }
+                        }
+                    })
+                }
+                waiting -= 1
+                guard waiting == 0, let workspace else { return }
+                if items.isEmpty {
+                    Dialog.error("The worker has no workspace to offer", "Open the folder in Utopia on the worker first.")
+                } else {
+                    workspace.window?.pick(placeholder: "The counterpart of \(workspace.name)", items: items)
+                }
+            }
+        }
     }
 
     static func leave() {
@@ -252,7 +331,10 @@ enum AllianceActions {
 
 final class AlliancePane: Pane {
     private let model = AlliancePaneModel()
-    private lazy var host = NSHostingView(rootView: AllianceView(alliance: .shared, pane: model))
+    private lazy var host: NSHostingView<AllianceView> = {
+        model.workspace = workspace
+        return NSHostingView(rootView: AllianceView(alliance: .shared, pane: model))
+    }()
 
     override var view: NSView { host }
 }

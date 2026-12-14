@@ -30,7 +30,7 @@ for option in "$@"; do
 done
 
 if [ "$BUILD" = yes ]; then
-    scripts/build.sh >/dev/null || { echo "error: the build failed (run scripts/build.sh to see why)" >&2; exit 2; }
+    scripts/build.sh >/dev/null 2>&1 || { echo "error: the build failed (run scripts/build.sh to see why)" >&2; exit 2; }
 fi
 [ -x "$APP" ] || { echo "error: there is no build at $APP" >&2; exit 2; }
 
@@ -310,12 +310,49 @@ hosting() {
     check "it goes on when the prime has quit" until_is "$D/W" prime.connected false
     check "and is still running" is "$D/W" terminals.0.running true
 
-    start prime "wait:3;alliance:ask terminal/list {};wait:1;alliance:dump $D/P2;alliance:ask terminal/end {\"terminal\":\"$TERMINAL\"};wait:2;alliance:dump $D/P3;quit"
+    start prime "wait:3;alliance:ask terminal/list {};wait:1;alliance:dump $D/P2;alliance:ask terminal/end {\"terminal\":\"$TERMINAL\"};wait:2;alliance:ask counterpart/clear {\"path\":\"$PORTDIR\"};wait:1;alliance:dump $D/P3;quit"
     prime=$LAST
     finish "$prime" 40
     check "a prime that comes back finds it" test "$(count "$D/P2" replies.0.result.terminals)$(value "$D/P2" replies.0.result.terminals.0.running)" = 1true
     check "nothing was started a second time" test "$(occurrences "$D/W" terminals.0.text ARGS:)" = 1
     check "the prime can end it" until_is "$D/W" terminals.0.running false
+    check "and take the counterpart back" test "$(count "$D/W" hosted)" = 0
+    stop "$worker"
+}
+
+# The owner's side of the same: a counterpart chosen on the prime, and the
+# pane "Claude on <worker>".
+counterparts() {
+    echo "A counterpart, and Claude on the worker in a pane"
+    D="$WORK/counterparts"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    start worker "alliance:live $D/W;wait:120;quit"
+    worker=$LAST
+    sleep 2
+    start prime "wait:3;pane:remoteClaude;wait:1;alliance:ask terminal/list {};wait:1;alliance:dump $D/P0;alliance:counterpart $PORTDIR;wait:2;alliance:dump $D/P1;alliance:ask terminal/list {};wait:1;alliance:dump $D/P2;alliance:open;wait:3;alliance:type hello;wait:2;alliance:text $D/F;capture:$D/pane.png;alliance:dump $D/P3;quit"
+    prime=$LAST
+    finish "$prime" 60
+    check "the pane is there before there is a counterpart, and says so" test "$(value "$D/P0" showing)$(value "$D/P0" pane.state)" = remoteClaudenoCounterpart
+    check "showing it starts nothing on the worker" test "$(count "$D/P0" replies.0.result.terminals)" = 0
+    check "the prime keeps the counterpart, with its repository" is "$D/P1" counterparts.0.repository example/port
+    check "the counterpart is for the prime's workspace" is "$D/P1" counterparts.0.workspace "$WORK/lead"
+    check "a new counterpart does nothing by itself" is "$D/P1" counterparts.0.byItself false
+    check "the worker keeps it too" is "$D/W" hosted.0 "$PORTDIR"
+    check "choosing a counterpart starts nothing either: the pane offers a button" test "$(value "$D/P2" pane.state)$(count "$D/P2" replies.1.result.terminals)" = idle0
+    check "the pane shows what Claude on the worker prints" grep -qF "ARGS:" "$D/F"
+    check "and what is typed into it reaches the worker" grep -qF hello "$D/F"
+    check "started by hand, it is not a run" is "$D/W" terminals.0.isRun false
+    check "the pane says which terminal it shows" is "$D/P3" pane.state attached
+
+    start prime "wait:4;alliance:dump $D/P4;alliance:text $D/G;alliance:end;wait:2;alliance:dump $D/P5;quit"
+    prime=$LAST
+    finish "$prime" 40
+    check "a prime started again shows the terminal in the pane it had" is "$D/P4" pane.state attached
+    check "with the recent text, once" test "$(grep -oF hello "$D/G" | wc -l | tr -d ' ')" = 1
+    check "and no second terminal on the worker" test "$(count "$D/W" terminals)" = 1
+    check "End Claude on the Worker ends it" until_is "$D/W" terminals.0.running false
+    check "the pane then offers to start it again" is "$D/P5" pane.state ended
     stop "$worker"
 }
 
@@ -342,6 +379,7 @@ wanted unreachable && unreachable
 wanted switch_off && switch_off
 wanted fresh && fresh
 wanted hosting && hosting
+wanted counterparts && counterparts
 
 echo
 if [ "$FAILED" -gt 0 ]; then

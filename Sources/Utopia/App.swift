@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.show()
         Updater.shared.start()
         AllianceWorker.shared.start()
+        AlliancePrime.shared.start()
         Alliance.shared.start()
         // A scripted check run stays in the background instead of taking the keyboard.
         let scripted = ProcessInfo.processInfo.environment["UTOPIA_RUN"] != nil
@@ -280,6 +281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         top("Alliance") { m in
             m.add("Show Alliance") { c.showPane(.alliance) }
+            m.addSeparator()
+            m.add("Claude on the Worker") { c.showPane(.remoteClaude) }
+            m.add("End Claude on the Worker") {
+                if let ws = c.current { AlliancePrime.shared.end(workspace: ws.path) }
+            }
         }
 
         top("Window") { m in

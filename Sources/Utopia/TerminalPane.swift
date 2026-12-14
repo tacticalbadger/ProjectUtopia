@@ -289,6 +289,8 @@ final class StartPromptView: FlippedView {
         self.button.controlSize = .large
         self.button.font = .systemFont(ofSize: 13)
         self.button.sizeToFit()
+        // With no title for it, there is nothing to press.
+        self.button.isHidden = button.isEmpty
         [titleLabel, detailLabel, self.button].forEach(addSubview)
         applyTheme()
     }

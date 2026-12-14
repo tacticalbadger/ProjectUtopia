@@ -312,6 +312,13 @@ final class WorkspaceController: DockHost {
             }
         } else if ref.kind == .claude {
             model.dockAtRoot(edge: .right, with: ref)
+        } else if ref.kind == .remoteClaude {
+            // Beside the Claude that runs here, when that is in the layout.
+            if let g = model.groups.first(where: { g in g.tabs.contains { $0.kind == .claude } }) {
+                model.add(ref, to: g)
+            } else {
+                model.dockAtRoot(edge: .right, with: ref)
+            }
         } else if bottomKinds.contains(ref.kind) {
             if let g = model.groups.first(where: { g in g.tabs.contains { bottomKinds.contains($0.kind) } }) {
                 model.add(ref, to: g)
@@ -660,6 +667,7 @@ enum PaneFactory {
         case .output: return OutputPane(workspace: workspace, ref: ref)
         case .debug: return DebugPane(workspace: workspace, ref: ref)
         case .alliance: return AlliancePane(workspace: workspace, ref: ref)
+        case .remoteClaude: return RemoteClaudePane(workspace: workspace, ref: ref)
         }
     }
 }
