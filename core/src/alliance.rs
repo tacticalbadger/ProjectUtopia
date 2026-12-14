@@ -26,6 +26,12 @@
 //!   {"kind":"alliance","link":7,"event":"allied","key":"…","hello":{…}}
 //!   {"kind":"alliance","link":7,"event":"refused","reason":"refused"}     (prime)
 //!   {"kind":"alliance","link":7,"event":"gone"}                           (worker)
+//!   {"kind":"alliance","link":7,"event":"locked","key":"…"}               (worker)
+//! "refused" has the reason "refused", "other-worker", "allied-already",
+//! "expired" or "closed". "locked" says that three requests to form an
+//! alliance did not finish and no more are taken until the port is opened
+//! afresh: a caller knows the code before the worker shows it, and could
+//! otherwise go on asking until the code was one it wanted.
 //! Each also has "side": "prime" or "worker", the side this copy is on.
 //! Once allied, the link is session 7: `rpc.send` and `rpc.stop` serve it,
 //! and its messages and its end arrive as any session's do.
@@ -39,7 +45,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -59,15 +65,22 @@ const SHAKE_FRAME: usize = 1024;
 
 /// What a caller is allowed before its request has been shown to the owner.
 pub(crate) struct Limits {
-    /// How long it has for each message, up to its code.
+    /// How long it has for each message, up to its code, however slowly
+    /// the message arrives.
     pub(crate) message: Duration,
     /// How many callers may be at that stage at once.
     pub(crate) callers: usize,
+    /// How long a code stays on show before the request is given up.
+    pub(crate) asking: Duration,
+    /// How many requests to form an alliance may fail to finish before a
+    /// worker takes no more. A caller knows the code before the worker
+    /// shows it, so without this it could try until the code suited it.
+    pub(crate) tries: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { message: Duration::from_secs(10), callers: 8 }
+        Limits { message: Duration::from_secs(10), callers: 8, asking: Duration::from_secs(300), tries: 3 }
     }
 }
 
@@ -122,6 +135,36 @@ fn write_frame(to: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     to.write_all(&frame)
 }
 
+/// Reads from a connection with one time limit for everything that is asked
+/// for, so that a peer sending a byte now and then does not get longer.
+struct Hurried<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Hurried<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let mut stream = self.stream;
+        stream.read(buffer)
+    }
+}
+
+/// Reads one frame, in `limit` at the most when there is one.
+fn read_frame_within(stream: &TcpStream, most: usize, limit: Option<Duration>) -> io::Result<Vec<u8>> {
+    match limit {
+        Some(limit) => read_frame(&mut Hurried { stream, until: Instant::now() + limit }, most),
+        None => {
+            let mut stream = stream;
+            read_frame(&mut stream, most)
+        }
+    }
+}
+
 fn read_frame(from: &mut impl Read, most: usize) -> io::Result<Vec<u8>> {
     let mut length = [0u8; 2];
     from.read_exact(&mut length)?;
@@ -134,16 +177,16 @@ fn read_frame(from: &mut impl Read, most: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Until a link has shown its code, neither side waits long for the other.
+/// Neither side waits long for the other to take what it sends: a side
+/// that stops reading is a side that has gone.
 fn hurry(stream: &TcpStream, limit: Duration) {
-    let _ = stream.set_read_timeout(Some(limit));
     let _ = stream.set_write_timeout(Some(limit));
 }
 
-/// From its code on, a link may be silent for as long as it likes. Writing
-/// keeps its limit: a side that stops reading is a side that has gone.
-fn settle(stream: &TcpStream) {
-    let _ = stream.set_read_timeout(None);
+/// From its code on, a link may be silent for as long as it likes.
+fn settle(secure: &mut Secure) {
+    secure.limit = None;
+    let _ = secure.stream.set_read_timeout(None);
 }
 
 fn noise(private: &[u8]) -> Result<Builder<'_>, snow::Error> {
@@ -222,6 +265,8 @@ enum Over {
     Quiet,
     /// This side refused; the answer is still on its way out.
     Answered,
+    /// A request on show at the worker ran out of time; the prime is being told.
+    Expired,
     /// The prime was turned away, or lost the worker, before being allied.
     Refused(&'static str),
     /// A request that was on show at the worker went away.
@@ -231,7 +276,7 @@ enum Over {
 fn finish(link: &Link, over: Over) {
     links().lock().unwrap().remove(&link.id);
     link.asking.store(false, Ordering::SeqCst);
-    if !matches!(over, Over::Answered) {
+    if !matches!(over, Over::Answered | Over::Expired) {
         let _ = link.socket.shutdown(Shutdown::Both);
     }
     if link.closed.load(Ordering::SeqCst) {
@@ -239,7 +284,7 @@ fn finish(link: &Link, over: Over) {
     }
     match over {
         Over::Refused(reason) => event(link, "refused", json!({ "reason": reason })),
-        Over::Gone => event(link, "gone", json!({})),
+        Over::Gone | Over::Expired => event(link, "gone", json!({})),
         Over::Done | Over::Quiet | Over::Answered => {}
     }
 }
@@ -248,6 +293,8 @@ fn finish(link: &Link, over: Over) {
 struct Secure {
     stream: TcpStream,
     noise: TransportState,
+    /// How long the other side has for each message, while it has a limit.
+    limit: Option<Duration>,
 }
 
 impl Secure {
@@ -259,7 +306,7 @@ impl Secure {
     }
 
     fn hear(&mut self) -> Option<Value> {
-        let sealed = read_frame(&mut self.stream, MAX_FRAME).ok()?;
+        let sealed = read_frame_within(&self.stream, MAX_FRAME, self.limit).ok()?;
         let mut plain = vec![0u8; sealed.len()];
         let length = self.noise.read_message(&sealed, &mut plain).ok()?;
         serde_json::from_slice(&plain[..length]).ok()
@@ -273,21 +320,27 @@ struct Shaken {
     hash: Vec<u8>,
 }
 
-fn shaken(stream: TcpStream, state: HandshakeState) -> Option<Shaken> {
+fn shaken(stream: TcpStream, state: HandshakeState, limit: Duration) -> Option<Shaken> {
     let key = state.get_remote_static()?.to_vec();
     let hash = state.get_handshake_hash().to_vec();
-    Some(Shaken { secure: Secure { stream, noise: state.into_transport_mode().ok()? }, key, hash })
+    let secure = Secure { stream, noise: state.into_transport_mode().ok()?, limit: Some(limit) };
+    Some(Shaken { secure, key, hash })
 }
 
 /// The prime's half of the handshake. `worker` is the key of the worker this
 /// prime means to reach, when it knows one.
-fn shake_as_prime(mut stream: TcpStream, private: &[u8], worker: Option<&[u8]>) -> Result<Shaken, &'static str> {
+fn shake_as_prime(
+    mut stream: TcpStream,
+    private: &[u8],
+    worker: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Shaken, &'static str> {
     const CLOSED: &str = "closed";
     let mut state = noise(private).and_then(Builder::build_initiator).map_err(|_| CLOSED)?;
     let mut scratch = [0u8; SHAKE_FRAME];
     let length = state.write_message(&[], &mut scratch).map_err(|_| CLOSED)?;
     write_frame(&mut stream, &scratch[..length]).map_err(|_| CLOSED)?;
-    let second = read_frame(&mut stream, SHAKE_FRAME).map_err(|_| CLOSED)?;
+    let second = read_frame_within(&stream, SHAKE_FRAME, Some(limit)).map_err(|_| CLOSED)?;
     state.read_message(&second, &mut scratch).map_err(|_| CLOSED)?;
     // The other side has now proved its key. If it is not the worker this
     // prime knows, it is told nothing more, not even the prime's own key.
@@ -298,19 +351,19 @@ fn shake_as_prime(mut stream: TcpStream, private: &[u8], worker: Option<&[u8]>) 
     }
     let length = state.write_message(&[], &mut scratch).map_err(|_| CLOSED)?;
     write_frame(&mut stream, &scratch[..length]).map_err(|_| CLOSED)?;
-    shaken(stream, state).ok_or(CLOSED)
+    shaken(stream, state, limit).ok_or(CLOSED)
 }
 
-fn shake_as_worker(mut stream: TcpStream, private: &[u8]) -> Option<Shaken> {
+fn shake_as_worker(mut stream: TcpStream, private: &[u8], limit: Duration) -> Option<Shaken> {
     let mut state = noise(private).and_then(Builder::build_responder).ok()?;
     let mut scratch = [0u8; SHAKE_FRAME];
-    let first = read_frame(&mut stream, SHAKE_FRAME).ok()?;
+    let first = read_frame_within(&stream, SHAKE_FRAME, Some(limit)).ok()?;
     state.read_message(&first, &mut scratch).ok()?;
     let length = state.write_message(&[], &mut scratch).ok()?;
     write_frame(&mut stream, &scratch[..length]).ok()?;
-    let third = read_frame(&mut stream, SHAKE_FRAME).ok()?;
+    let third = read_frame_within(&stream, SHAKE_FRAME, Some(limit)).ok()?;
     state.read_message(&third, &mut scratch).ok()?;
-    shaken(stream, state)
+    shaken(stream, state, limit)
 }
 
 /// Hands the connection to two threads of its own: one opens what arrives and
@@ -318,7 +371,7 @@ fn shake_as_worker(mut stream: TcpStream, private: &[u8]) -> Option<Shaken> {
 /// When the queue's last sender is dropped, what is queued still goes out and
 /// then the connection is closed.
 fn carry(secure: Secure, link: &Link) -> Option<Sender<Vec<u8>>> {
-    let Secure { stream, noise } = secure;
+    let Secure { stream, noise, .. } = secure;
     let mut incoming = stream.try_clone().ok()?;
     let mut outgoing = stream;
     let noise = Arc::new(Mutex::new(noise));
@@ -388,9 +441,10 @@ fn ask(
     private: &[u8],
     hello: &Value,
     worker: Option<&[u8]>,
+    limits: &Limits,
 ) -> Over {
     const CLOSED: Over = Over::Refused("closed");
-    let Shaken { mut secure, key, hash } = match shake_as_prime(stream, private, worker) {
+    let Shaken { mut secure, key, hash } = match shake_as_prime(stream, private, worker, limits.message) {
         Ok(shaken) => shaken,
         Err(reason) => return Over::Refused(reason),
     };
@@ -399,7 +453,7 @@ fn ask(
             return CLOSED;
         }
         let Some(theirs) = secure.hear().as_ref().and_then(greeting) else { return CLOSED };
-        settle(&secure.stream);
+        settle(&mut secure);
         let Some(out) = carry(secure, link) else { return CLOSED };
         return allied(link, out, inbox, &key, theirs);
     }
@@ -418,14 +472,20 @@ fn ask(
     if secure.say(&json!({"form": "reveal", "nonce": hex(&mine)})).is_none() {
         return CLOSED;
     }
-    settle(&secure.stream);
+    settle(&mut secure);
     event(link, "code", json!({"code": code(&hash, &mine, &nonce), "key": hex(&key), "hello": theirs}));
     let Some(out) = carry(secure, link) else { return CLOSED };
+    // The code does not stay on show for ever: the longer it does, the
+    // longer somebody has to get a worker to show the same one.
+    let until = Instant::now() + limits.asking;
     loop {
-        match inbox.recv() {
+        match inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Signal::Peer(message)) if message["form"] == "allowed" => return allied(link, out, inbox, &key, theirs),
-            Ok(Signal::Peer(message)) if message["form"] == "refused" => return Over::Refused("refused"),
+            Ok(Signal::Peer(message)) if message["form"] == "refused" => {
+                return Over::Refused(if message["reason"] == "expired" { "expired" } else { "refused" });
+            }
             Ok(Signal::Allow(_)) => {}
+            Err(RecvTimeoutError::Timeout) => return Over::Refused("expired"),
             _ => return CLOSED,
         }
     }
@@ -473,6 +533,22 @@ struct Home {
     asked: Mutex<bool>,
     /// How many callers have not yet shown a code or proved to be the prime.
     hearing: AtomicUsize,
+    /// How many requests to form an alliance did not end in one.
+    unfinished: AtomicUsize,
+}
+
+impl Home {
+    /// A request to form an alliance has ended without one. At the limit,
+    /// the worker takes no more until its port is opened afresh, and says so.
+    fn did_not_finish(&self, link: &Link, key: &[u8]) {
+        if self.unfinished.fetch_add(1, Ordering::SeqCst) + 1 == self.limits.tries {
+            event(link, "locked", json!({ "key": hex(key) }));
+        }
+    }
+
+    fn takes_no_more(&self) -> bool {
+        self.unfinished.load(Ordering::SeqCst) >= self.limits.tries
+    }
 }
 
 /// A caller's place among those a worker is still hearing out.
@@ -523,7 +599,9 @@ pub(crate) struct Listener {
 
 /// The worker's side of one link, on the link's own thread.
 fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &Home, heard: Hearing) -> Over {
-    let Some(Shaken { mut secure, key, hash }) = shake_as_worker(stream, &home.private) else { return Over::Quiet };
+    let Some(Shaken { mut secure, key, hash }) = shake_as_worker(stream, &home.private, home.limits.message) else {
+        return Over::Quiet;
+    };
     // A worker with a prime answers nobody else, and tells them nothing.
     if home.prime.lock().unwrap().as_ref().is_some_and(|prime| *prime != key) {
         return Over::Quiet;
@@ -537,7 +615,7 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
         match prime.as_ref() {
             Some(prime) if *prime != key => return Over::Quiet,
             Some(_) => None,
-            None if !forming => return Over::Quiet,
+            None if !forming || home.takes_no_more() => return Over::Quiet,
             None => match Asked::take(home) {
                 Some(asked) => Some(asked),
                 None => return Over::Quiet,
@@ -554,7 +632,7 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
         if secure.say(&json!({ "hello": home.hello })).is_none() {
             return Over::Quiet;
         }
-        settle(&secure.stream);
+        settle(&mut secure);
         drop(heard);
         let Some(out) = carry(secure, link) else { return Over::Quiet };
         return allied(link, out, inbox, &key, theirs);
@@ -566,18 +644,31 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
     if secure.say(&json!({"form": "nonce", "nonce": hex(&mine), "hello": home.hello})).is_none() {
         return Over::Quiet;
     }
-    let Some(reveal) = secure.hear().filter(|message| message["form"] == "reveal") else { return Over::Quiet };
-    let Some(revealed) = reveal["nonce"].as_str().and_then(unhex32) else { return Over::Quiet };
-    if !commitment_holds(&commitment, &revealed) {
+    // From here the caller can work the code out for itself. If it goes
+    // away now, it may have been looking for one that suited it: every
+    // request that does not end in an alliance is counted from this point.
+    let revealed = secure
+        .hear()
+        .filter(|message| message["form"] == "reveal")
+        .and_then(|reveal| reveal["nonce"].as_str().and_then(unhex32))
+        .filter(|revealed| commitment_holds(&commitment, revealed));
+    let Some(revealed) = revealed else {
+        home.did_not_finish(link, &key);
         return Over::Quiet;
-    }
-    settle(&secure.stream);
+    };
+    settle(&mut secure);
     drop(heard);
     link.asking.store(true, Ordering::SeqCst);
     event(link, "code", json!({"code": code(&hash, &revealed, &mine), "key": hex(&key), "hello": theirs}));
-    let Some(out) = carry(secure, link) else { return Over::Gone };
-    let answer = inbox.recv();
+    let Some(out) = carry(secure, link) else {
+        home.did_not_finish(link, &key);
+        return Over::Gone;
+    };
+    let answer = inbox.recv_timeout(home.limits.asking);
     link.asking.store(false, Ordering::SeqCst);
+    if !matches!(answer, Ok(Signal::Allow(true))) {
+        home.did_not_finish(link, &key);
+    }
     match answer {
         Ok(Signal::Allow(true)) => {
             if out.send(json!({"form": "allowed"}).to_string().into_bytes()).is_err() {
@@ -592,6 +683,10 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
         Ok(Signal::Allow(false)) => {
             let _ = out.send(json!({"form": "refused"}).to_string().into_bytes());
             Over::Answered
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let _ = out.send(json!({"form": "refused", "reason": "expired"}).to_string().into_bytes());
+            Over::Expired
         }
         // The prime gave up, or said something it should not have.
         _ => Over::Gone,
@@ -638,6 +733,7 @@ pub(crate) fn open(
             prime: Mutex::new(prime),
             asked: Mutex::new(false),
             hearing: AtomicUsize::new(0),
+            unfinished: AtomicUsize::new(0),
         }),
     });
     let me = listener.clone();
@@ -737,15 +833,19 @@ pub fn unlisten(_a: &Value) -> CallResult {
 /// `worker`, its key, the two are allied at once if the worker agrees it knows
 /// this prime; without, a request to form an alliance is made.
 pub fn connect(a: &Value) -> CallResult {
+    call_with(a, Limits::default())
+}
+
+pub(crate) fn call_with(a: &Value, limits: Limits) -> CallResult {
     let (host, port, private, hello) = (arg_str(a, "host")?, port_arg(a)?, private_arg(a)?, hello_arg(a)?);
     let worker = key_arg(a, "worker")?;
     let stream = reach(host, port)?;
     let _ = stream.set_nodelay(true);
-    hurry(&stream, Limits::default().message);
+    hurry(&stream, limits.message);
     let (link, inbox) = new_link(&stream, None).map_err(|e| e.to_string())?;
     let id = link.id;
     thread::spawn(move || {
-        let over = ask(&link, stream, &inbox, &private, &hello, worker.as_deref());
+        let over = ask(&link, stream, &inbox, &private, &hello, worker.as_deref(), &limits);
         finish(&link, over);
     });
     Ok(json!({ "link": id }))
@@ -850,6 +950,21 @@ mod tests {
     /// test that needs a port to stay closed holds this for writing, so that
     /// no other test is handed the port it has just given up.
     static PORTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// Whether a port that has just been closed stops answering. It may
+    /// answer for an instant more: a program that another test is starting at
+    /// that moment holds a copy of every open socket until it is running.
+    /// Nothing is served in that instant; the connection is reset.
+    fn closes(port: u16) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
 
     fn worker_with(me: &Side, prime: Option<&str>, limits: Limits) -> Arc<Listener> {
         let prime = prime.map(|p| unhex(p).unwrap());
@@ -1109,7 +1224,7 @@ mod tests {
         unlisten(&json!({})).unwrap();
         events.wait("the end on the worker", of_session(at_worker, "exit"));
         events.wait("the end on the prime", of_session(at_prime, "exit"));
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        assert!(closes(port), "the port is still open");
         unlisten(&json!({})).unwrap();
     }
 
@@ -1117,6 +1232,7 @@ mod tests {
     fn connecting_to_nothing_fails_within_the_time_limit() {
         let _closed = PORTS.write().unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(closes(port));
         let p = side();
         let started = Instant::now();
         let tried = connect(&json!({"host": "127.0.0.1", "port": port, "private": p.private, "hello": {}}));
@@ -1127,7 +1243,7 @@ mod tests {
     #[test]
     fn a_caller_that_says_nothing_is_dropped() {
         let w = side();
-        let listener = worker_with(&w, None, Limits { message: Duration::from_millis(200), callers: 8 });
+        let listener = worker_with(&w, None, Limits { message: Duration::from_millis(200), ..Limits::default() });
         let mut silent = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
         silent.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut rest = Vec::new();
@@ -1138,7 +1254,7 @@ mod tests {
     #[test]
     fn only_so_many_callers_are_heard_at_once() {
         let w = side();
-        let listener = worker_with(&w, None, Limits { message: Duration::from_secs(4), callers: 2 });
+        let listener = worker_with(&w, None, Limits { message: Duration::from_secs(4), callers: 2, ..Limits::default() });
         let silent: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(("127.0.0.1", listener.port)).unwrap()).collect();
         let until = Instant::now() + Duration::from_secs(2);
         while listener.home.hearing.load(Ordering::SeqCst) < 2 && Instant::now() < until {
@@ -1151,6 +1267,123 @@ mod tests {
         let mut rest = Vec::new();
         assert_eq!(third.read_to_end(&mut rest).expect("the end of the stream"), 0);
         drop(silent);
+        shut(&listener);
+    }
+
+    /// Goes as far as the worker's number and then hangs up, as somebody
+    /// trying one code after another would.
+    fn abandon(me: &Side, port: u16) {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let limit = Limits::default().message;
+        let Shaken { mut secure, .. } = shake_as_prime(stream, &unhex(&me.private).unwrap(), None, limit).unwrap();
+        let mine = random().unwrap();
+        let commit = json!({"form": "commit", "commit": hex(&sha256(&mine)), "hello": {"name": "somebody"}});
+        secure.say(&commit).unwrap();
+        assert_eq!(secure.hear().unwrap()["form"], "nonce");
+    }
+
+    #[test]
+    fn requests_that_do_not_finish_are_counted_and_then_no_more_are_taken() {
+        let mut events = listen_for_events();
+        let (p, w, other) = (side(), side(), side());
+        let listener = worker(&w, None);
+        for _ in 0..3 {
+            abandon(&other, listener.port);
+        }
+        events.wait("word that no more are taken", from_key(&other.public, "locked"));
+        events.none("anything else about the one who tried", A_MOMENT, |e| {
+            e["key"] == other.public.as_str() && e["event"] != "locked"
+        });
+        // Nobody is shown now, not even the right prime, until the port is opened afresh.
+        let late = call(&p, listener.port, None);
+        assert_eq!(events.wait("the refusal", of_link(late, "refused"))["reason"], "closed");
+        events.none("a code", A_MOMENT, any_from(&p.public));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_request_that_was_shown_and_went_counts_too() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        for _ in 0..3 {
+            let (at_prime, at_worker, _, _) = request(&mut events, &p, listener.port);
+            close(&json!({"link": at_prime})).unwrap();
+            events.wait("word that it went", of_link(at_worker, "gone"));
+        }
+        events.wait("word that no more are taken", from_key(&p.public, "locked"));
+        let late = call(&p, listener.port, None);
+        assert_eq!(events.wait("the refusal", of_link(late, "refused"))["reason"], "closed");
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_refusal_counts_but_an_alliance_does_not() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        for _ in 0..2 {
+            let (at_prime, at_worker, _, _) = request(&mut events, &p, listener.port);
+            allow(&json!({"link": at_worker, "allow": false})).unwrap();
+            events.wait("the refusal", of_link(at_prime, "refused"));
+        }
+        assert_eq!(listener.home.unfinished.load(Ordering::SeqCst), 2);
+        form(&mut events, &p, listener.port);
+        assert_eq!(listener.home.unfinished.load(Ordering::SeqCst), 2);
+        events.none("word that no more are taken", A_MOMENT, |e| e["event"] == "locked" && e["key"] == p.public.as_str());
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_code_the_worker_shows_runs_out_of_time() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let limits = Limits { asking: Duration::from_millis(400), ..Limits::default() };
+        let listener = worker_with(&w, None, limits);
+        let (at_prime, at_worker, _, _) = request(&mut events, &p, listener.port);
+        events.wait("word that it went", of_link(at_worker, "gone"));
+        assert_eq!(events.wait("the prime's word", of_link(at_prime, "refused"))["reason"], "expired");
+        assert!(allow(&json!({"link": at_worker, "allow": true})).is_err());
+        assert_eq!(listener.home.unfinished.load(Ordering::SeqCst), 1);
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_code_the_prime_shows_runs_out_of_time() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        let asked = json!({"host": "127.0.0.1", "port": listener.port, "private": p.private, "hello": {"name": "the prime"}});
+        let limits = Limits { asking: Duration::from_millis(400), ..Limits::default() };
+        let at_prime = call_with(&asked, limits).unwrap()["link"].as_u64().unwrap();
+        let at_worker = events.wait("code on the worker", from_key(&p.public, "code"))["link"].as_u64().unwrap();
+        assert_eq!(events.wait("the prime's word", of_link(at_prime, "refused"))["reason"], "expired");
+        events.wait("word on the worker that it went", of_link(at_worker, "gone"));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_caller_that_drips_its_bytes_is_dropped() {
+        let w = side();
+        let limits = Limits { message: Duration::from_millis(400), ..Limits::default() };
+        let listener = worker_with(&w, None, limits);
+        let mut slow = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+        slow.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        // The length of a message, then the message a byte at a time: each
+        // byte arrives well inside the limit, the whole never does.
+        slow.write_all(&[0, 32]).unwrap();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(150));
+            let _ = slow.write_all(&[7]);
+        }
+        // It is still dripping, and three limits have gone by. A byte was
+        // sent a moment ago, so only a limit on the whole message ends this.
+        let mut rest = [0u8; 1];
+        match slow.read(&mut rest) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {}
+            other => panic!("the caller was still being heard: {other:?}"),
+        }
         shut(&listener);
     }
 }
