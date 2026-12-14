@@ -67,12 +67,17 @@ public struct RunRecord: Codable, Equatable {
     /// The worker's name for the terminal, once it has started.
     public var terminal: String?
     public var startedAt: Double
+    /// The standing the owner was last told of for this run, by its name.
+    /// It is kept so that what happened while Utopia was closed is told when
+    /// it is opened, and nothing is told twice.
+    public var announced: String?
 
-    public init(workspace: String, version: String, terminal: String?, startedAt: Double) {
+    public init(workspace: String, version: String, terminal: String?, startedAt: Double, announced: String? = nil) {
         self.workspace = workspace
         self.version = version
         self.terminal = terminal
         self.startedAt = startedAt
+        self.announced = announced
     }
 }
 

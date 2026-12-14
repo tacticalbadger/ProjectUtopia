@@ -236,6 +236,24 @@ func allianceChecks() {
                        RemoteTerminal(terminal: "2", path: "/b", running: true, isRun: true, quietSeconds: 0)]) == nil)
     }
 
+    check("a worker takes as its prime only the one it knows, or the one its owner has just allowed") {
+        try expect(WorkerRules.takesPrime(key: "a", known: "a", allowedByOwner: false))
+        try expect(!WorkerRules.takesPrime(key: "b", known: "a", allowedByOwner: false))
+        try expect(!WorkerRules.takesPrime(key: "b", known: "a", allowedByOwner: true))
+        try expect(WorkerRules.takesPrime(key: "b", known: nil, allowedByOwner: true))
+        // A worker that has left is not given its old prime back by a link that was already on its way.
+        try expect(!WorkerRules.takesPrime(key: "a", known: nil, allowedByOwner: false))
+    }
+
+    check("a run remembers what the owner was last told about it") {
+        var run = RunRecord(workspace: "/l", version: "0.6.1", terminal: "3", startedAt: 1)
+        try expect(run.announced == nil)
+        run.announced = "working"
+        try expectEqual(try JSONDecoder().decode(RunRecord.self, from: JSONEncoder().encode(run)), run)
+        let old = #"{"workspace": "/l", "version": "0.6.1", "startedAt": 1}"#
+        try expect(try JSONDecoder().decode(RunRecord.self, from: Data(old.utf8)).announced == nil)
+    }
+
     check("recent text keeps the newest bytes") {
         var recent = RecentBytes(limit: 4)
         recent.append([1, 2, 3][...])

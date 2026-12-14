@@ -1,6 +1,6 @@
 # Alliance: Utopia on one machine works through Utopia on another
 
-Design, 2026-12-13. Not built yet.
+Design, 2026-12-13. Built for the Mac in Utopia 0.3.3.
 
 ## Why
 
@@ -27,7 +27,7 @@ On the prime:
 
     Alliance                                    This Mac is the prime
     Workers
-      ● Windows 11    connected       Utopia 0.4.0
+      ● Windows 11    connected       Utopia 0.3.3
       [ Add a worker… ]
     Counterparts                                              By itself
       Heracles   →  Windows 11 › Heracles for Windows   0.6.0, level   [✓]
@@ -135,6 +135,13 @@ started is still going. Showing the pane starts nothing by itself.
   not a draft or pre-release, tag `vX.Y.Z`, compared by number. Read at
   launch, every 15 minutes, more often during a run, and on "Check Now".
 
+- **Forming is limited.** A caller can work out the six digits before the
+  worker shows them, so it must not be able to ask again and again until
+  they suit it. Every request that does not end in an alliance is counted;
+  after three a worker takes no more until its switch is turned off and on.
+  A code stays on show for five minutes at the most. (Added when the Mac
+  version was reviewed.)
+
 ## Goals, and what it is not
 
 Goals: the three Windows ports follow their Mac apps without the owner going
@@ -209,8 +216,9 @@ forms, a wrong key is refused, a worker with a prime refuses another.
 
 1. The owner ports Utopia 0.3.0 to Windows by hand. Not part of this design.
 2. Alliance is built in Utopia for the Mac and tried on one Mac. It is
-   released, as 0.4.0, when the owner says.
-3. 0.4.0 is ported to Utopia for Windows. This is the last port started by
+   released, as 0.3.3, when the owner says. (Built and released on
+   2026-12-14; the owner chose the number.)
+3. 0.3.3 is ported to Utopia for Windows. This is the last port started by
    hand at the worker.
 4. The alliance is formed and counterparts are set for Heracles, Toolbox and
    Utopia.

@@ -52,6 +52,9 @@ final class AlliancePrime: ObservableObject {
     private var starting: Set<String> = []
     /// What the owner was told, newest last.
     private(set) var notices: [String] = []
+    /// Counterparts a worker would not take when it was last told of them,
+    /// by workspace, with the worker's reason.
+    private var declined: [String: String] = [:]
     /// Shows a workspace's pane "Claude on <worker>" if the workspace is
     /// open in this window, without taking the keyboard. Set by the window.
     var paneOpener: ((String) -> RemoteClaudePane?)?
@@ -83,6 +86,7 @@ final class AlliancePrime: ObservableObject {
         }
         alliance.whenAllied { [weak self] link, _ in
             guard link != Alliance.primeID else { return }
+            self?.reassert(worker: link)
             self?.refreshPanes(ofWorker: link)
             self?.checkNow()
         }
@@ -180,15 +184,19 @@ final class AlliancePrime: ObservableObject {
             // What was read about a counterpart that has since changed does not count.
             guard let reading = readings[counterpart.workspace], reading.counterpart.path == counterpart.path,
                   reading.counterpart.worker == counterpart.worker else { continue }
+            if let why = declined[counterpart.workspace] {
+                let on = worker(counterpart.worker)?.name ?? "The worker"
+                next[counterpart.workspace] = .unknown("\(on) no longer has this counterpart. \(why) Choose the counterpart again.")
+                continue
+            }
             let run = leadVersion(reading).flatMap { self.run(of: counterpart, version: $0.text) }
             next[counterpart.workspace] = standing(from: reading, run: run)
         }
         let before = standings
         if next != standings { standings = next }
         for counterpart in Alliance.shared.state.counterparts {
-            // The first look after launch tells the owner nothing new.
-            guard let now = next[counterpart.workspace], let was = before[counterpart.workspace], was.name != now.name else { continue }
-            became(now, counterpart)
+            guard let now = next[counterpart.workspace] else { continue }
+            tell(now, was: before[counterpart.workspace], counterpart)
         }
         // A run that is being worked on is looked at every minute.
         if soon == nil, next.values.contains(.working) {
@@ -219,8 +227,44 @@ final class AlliancePrime: ObservableObject {
         return RunView(running: terminal.running, quietSeconds: terminal.quietSeconds)
     }
 
-    /// A workspace's standing has changed to this.
-    private func became(_ standing: Standing, _ counterpart: CounterpartRecord) {
+    /// Tells the owner what has become of a workspace's port, once.
+    private func tell(_ now: Standing, was: Standing?, _ counterpart: CounterpartRecord) {
+        let workspace = counterpart.workspace
+        let newest = readings[workspace].flatMap(leadVersion)
+        if case .level = now, let newest {
+            // Its runs for versions the lead has left behind are done with.
+            Alliance.shared.update { state in
+                state.runs.removeAll { run in
+                    run.workspace == workspace && (Version(tag: run.version).map { $0 < newest } ?? true)
+                }
+            }
+        }
+        let isNews: Bool
+        switch now {
+        case .working, .needsYou, .draftWaiting, .stopped: isNews = true
+        case .level, .behind, .unknown: isNews = false
+        }
+        guard isNews else { return }
+        let runs = Alliance.shared.state.runs
+        if let record = runs.first(where: { $0.workspace == workspace && $0.version == newest?.text }) {
+            // A run of Utopia's remembers what was last said about it. So
+            // what happened while Utopia was closed is said when it is
+            // opened, and nothing is said twice.
+            guard record.announced != now.name else { return }
+            Alliance.shared.update { state in
+                if let index = state.runs.firstIndex(where: { $0.workspace == workspace && $0.version == record.version }) {
+                    state.runs[index].announced = now.name
+                }
+            }
+            announce(now, counterpart)
+        } else if let was, was.name != now.name {
+            // No run of Utopia's (a draft made by hand, say): only what
+            // changes while Utopia is open is news.
+            announce(now, counterpart)
+        }
+    }
+
+    private func announce(_ standing: Standing, _ counterpart: CounterpartRecord) {
         let name = counterpart.workspace.lastPathComponent
         let record = worker(counterpart.worker)
         let on = record?.name ?? "the worker"
@@ -235,15 +279,7 @@ final class AlliancePrime: ObservableObject {
             post("\(name) \(version) for \(system) is a draft on GitHub, waiting for you to publish it.")
         case .stopped:
             post("\(name): the port on \(on) stopped without a draft.")
-        case .level:
-            // Its runs for versions the lead has left behind are done with.
-            guard let newest = readings[counterpart.workspace].flatMap(leadVersion) else { return }
-            Alliance.shared.update { state in
-                state.runs.removeAll { run in
-                    run.workspace == counterpart.workspace && (Version(tag: run.version).map { $0 < newest } ?? true)
-                }
-            }
-        case .behind, .unknown:
+        case .level, .behind, .unknown:
             break
         }
     }
@@ -500,6 +536,15 @@ final class AlliancePrime: ObservableObject {
                 }
                 let name = Alliance.plain(remote.name, or: remote.path.lastPathComponent)
                 Alliance.shared.update { state in
+                    // Choosing the folder it already has changes nothing but
+                    // what the worker calls it: its switch and its runs stay.
+                    if let index = state.counterparts.firstIndex(where: {
+                        $0.workspace == workspace && $0.worker == worker && $0.path == remote.path
+                    }) {
+                        state.counterparts[index].name = name
+                        state.counterparts[index].repository = repository
+                        return
+                    }
                     state.counterparts.removeAll { $0.workspace == workspace }
                     state.runs.removeAll { $0.workspace == workspace }
                     state.counterparts.append(CounterpartRecord(
@@ -540,8 +585,31 @@ final class AlliancePrime: ObservableObject {
         theirs.forEach { changed($0.workspace) }
     }
 
+    /// Tells a worker that has just connected which of its folders are this
+    /// prime's counterparts. It usually knows. One that left the alliance and
+    /// was added again has forgotten them, and without this every one of
+    /// them would be refused from then on.
+    private func reassert(worker id: String) {
+        guard let peer = Alliance.shared.peer(id) else { return }
+        for counterpart in Alliance.shared.state.counterparts where counterpart.worker == id {
+            peer.request(AllianceMethod.counterpartSet, ["path": counterpart.path]) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.declined[counterpart.workspace] = nil
+                case .failure(let failure):
+                    // Only the worker's own "no" counts, not a link that was lost meanwhile.
+                    guard failure.code == -32000 else { return }
+                    self.declined[counterpart.workspace] = Alliance.plain(failure.message, or: "It gave no reason.", limit: 200)
+                }
+                self.settle()
+            }
+        }
+    }
+
     /// A workspace's counterpart is not what it was: its pane looks again.
     private func changed(_ workspace: String) {
+        declined[workspace] = nil
         objectWillChange.send()
         settle()
         checkNow()
@@ -621,16 +689,22 @@ final class AlliancePrime: ObservableObject {
                 return
             }
             if let running = listed.first(where: { $0.path == counterpart.path && $0.running }) {
+                // If it is on show already there is nothing to do, and nothing to draw twice.
+                if pane.showing == .attached(running.terminal), self.routes[running.terminal]?.pane === pane { return }
                 self.show(running.terminal, of: record, in: pane)
             } else if case .ended = pane.showing {
-                // What the program said before it ended stays on show.
+                // What the program said before it ended is on show already.
+            } else if let ended = listed.last(where: { $0.path == counterpart.path }) {
+                // It ended while this pane was not looking. The worker has
+                // kept what it said, so that it can still be read.
+                self.show(ended.terminal, of: record, in: pane, ended: true)
             } else {
                 pane.show(.idle(record.name))
             }
         }
     }
 
-    private func show(_ terminal: String, of worker: WorkerRecord, in pane: RemoteClaudePane) {
+    private func show(_ terminal: String, of worker: WorkerRecord, in pane: RemoteClaudePane, ended: Bool = false) {
         guard let peer = Alliance.shared.peer(worker.id) else {
             pane.show(.unreachable(worker.name))
             return
@@ -640,11 +714,25 @@ final class AlliancePrime: ObservableObject {
         pane.show(.attached(terminal))
         // The worker answers, then sends the recent text, then what follows.
         peer.request(AllianceMethod.terminalAttach, ["terminal": terminal]) { [weak self, weak pane] result in
-            guard case .failure(let failure) = result, let pane, pane.showing == .attached(terminal) else { return }
-            self?.routes[terminal] = nil
-            pane.show(.failed(worker.name, failure.message))
+            guard let pane, pane.showing == .attached(terminal) else { return }
+            if case .failure(let failure) = result {
+                self?.routes[terminal] = nil
+                pane.show(.failed(worker.name, Alliance.plain(failure.message, or: "It gave no reason.", limit: 200)))
+                return
+            }
+            guard ended else { return }
+            // The worker sends what the program printed straight after its
+            // answer. Whatever is asked now is answered after that text, so
+            // when this answer comes the text is all here.
+            peer.request(AllianceMethod.ping) { [weak self, weak pane] _ in
+                guard let pane, pane.showing == .attached(terminal) else { return }
+                self?.routes[terminal] = nil
+                pane.ended(code: nil)
+            }
         }
-        peer.notify(AllianceMethod.terminalResize, ["terminal": terminal, "cols": pane.cols, "rows": pane.rows])
+        if !ended {
+            peer.notify(AllianceMethod.terminalResize, ["terminal": terminal, "cols": pane.cols, "rows": pane.rows])
+        }
     }
 
     /// Starts Claude Code in the workspace's counterpart, with an opening

@@ -253,6 +253,15 @@ struct AllianceView: View {
                     }
             }
             .padding(.leading, 16)
+            if let formed = alliance.formed, formed.worker == worker.id {
+                HStack(spacing: 10) {
+                    Text("Formed with the number \(spaced(formed.code)). If \(worker.name) did not show that number and wait for you to allow it, something else answered: remove it.")
+                        .font(.system(size: 11.5)).foregroundColor(.theme(.warning)).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("It Did") { alliance.dismissFormed() }.controlSize(.small).fixedSize()
+                }
+                .padding(.leading, 16)
+            }
         }
     }
 

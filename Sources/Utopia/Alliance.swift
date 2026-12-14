@@ -43,6 +43,15 @@ final class Alliance: ObservableObject {
     @Published private(set) var problem: String?
     /// The address being called for the first time, until it answers.
     @Published private(set) var calling: String?
+    /// The worker this prime has just formed an alliance with, and the
+    /// number that was on show. Nobody clicks on the prime, so the number is
+    /// kept beside the worker for the owner to check against the worker's.
+    @Published private(set) var formed: Formed?
+
+    struct Formed: Equatable {
+        let worker: String
+        let code: String
+    }
 
     /// A request from the other side of an allied link that is not a ping:
     /// the link's name, the method, its parameters, and a reply to call once.
@@ -64,6 +73,8 @@ final class Alliance: ObservableObject {
     }
 
     private var calls: [Int: Call] = [:]
+    /// The request the owner of this worker has allowed, until it is allied.
+    private var allowed: Int?
     /// What the core reported about a call before its number was known here.
     private var early: [Int: [[String: Any]]] = [:]
     /// The workers a call is on its way to.
@@ -256,6 +267,7 @@ final class Alliance: ObservableObject {
         if request.incoming {
             let taken = (try? Core.call(Bool.self, "alliance.allow", ["link": request.link, "allow": allow])) ?? false
             // Once allowed, the request stays on show until the core says the two are allied.
+            if allow && taken { allowed = request.link }
             if !allow || !taken { self.request = nil }
         } else if !allow {
             calls[request.link] = nil
@@ -281,6 +293,7 @@ final class Alliance: ObservableObject {
             state.counterparts.removeAll { $0.worker == id }
             state.workers.removeAll { $0.id == id }
         }
+        if formed?.worker == id { formed = nil }
         if state.workers.isEmpty { problem = nil }
     }
 
@@ -307,19 +320,22 @@ final class Alliance: ObservableObject {
             calling = nil
             request = Request(link: link, code: Alliance.plain(event["code"]), name: who, incoming: !mine)
         case ("allied", true):
-            alliedToWorker(link, key: key, name: who, hello: hello)
+            alliedToWorker(link, key: key, name: who, hello: hello, code: request?.link == link ? request?.code : nil)
         case ("allied", false):
             alliedToPrime(link, key: key, name: who)
         case ("refused", true):
             refused(link, reason: event["reason"] as? String ?? "closed")
         case ("gone", false):
             if request?.link == link { request = nil }
+        case ("locked", false):
+            problem = "Three requests to form an alliance did not finish, so this Mac takes no more. "
+                + "Switch “Accept an alliance” off and on to take requests again."
         default:
             break
         }
     }
 
-    private func alliedToWorker(_ link: Int, key: String, name: String, hello: [String: Any]) {
+    private func alliedToWorker(_ link: Int, key: String, name: String, hello: [String: Any], code: String?) {
         guard let call = calls.removeValue(forKey: link) else { return }
         let system = Alliance.plain(hello["system"], or: "unknown", limit: 24)
         let version = Alliance.plain(hello["version"], or: "?", limit: 24)
@@ -353,14 +369,22 @@ final class Alliance: ObservableObject {
             state.workers[index].version = version
         }
         problem = nil
+        if let code { formed = Formed(worker: id, code: code) }
         establish(id, link)
+    }
+
+    /// The owner has checked the number beside the new worker.
+    func dismissFormed() {
+        formed = nil
     }
 
     private func alliedToPrime(_ link: Int, key: String, name: String) {
         if request?.link == link { request = nil }
+        let byOwner = allowed == link
+        if byOwner { allowed = nil }
         // The core lets nobody through but the prime, or the one the owner
-        // has just allowed. This is the same rule, checked again.
-        if let prime = state.prime, prime.key != key {
+        // has just allowed. This is the same rule, checked again here.
+        guard WorkerRules.takesPrime(key: key, known: state.prime?.key, allowedByOwner: byOwner) else {
             close(link)
             return
         }
@@ -380,7 +404,8 @@ final class Alliance: ObservableObject {
             trying.remove(id)
             guard let worker = state.workers.first(where: { $0.id == id }) else { return }
             problem = reason == "closed"
-                ? "\(worker.name) did not accept this Mac. If it has left the alliance, remove it here and add it again."
+                ? "\(worker.name) did not answer as this Mac's worker. Utopia keeps trying. "
+                    + "If it has left the alliance, choose Add a Worker… and name it again."
                 : Alliance.words(forRefusal: reason)
         }
     }
@@ -388,6 +413,7 @@ final class Alliance: ObservableObject {
     static func words(forRefusal reason: String) -> String {
         switch reason {
         case "refused": return "That machine refused."
+        case "expired": return "Nobody allowed the request in time. Choose Add a Worker… to ask again."
         case "other-worker": return "That is not the worker this alliance was formed with."
         case "allied-already":
             return "That worker is already in an alliance with this Mac. Choose Leave the Alliance there, then add it again."
@@ -486,6 +512,7 @@ final class Alliance: ObservableObject {
             },
         ]
         if let request { out["code"] = request.code }
+        if let formed { out["formed"] = ["code": formed.code] }
         if let problem { out["problem"] = problem }
         if let prime = state.prime {
             out["prime"] = ["name": prime.name, "connected": connected.contains(Alliance.primeID)]
@@ -585,6 +612,8 @@ extension MainWindowController {
         case "end":
             if let ws = current { AlliancePrime.shared.end(workspace: ws.path) }
         case "check": AlliancePrime.shared.checkNow()
+        case "stopall": AllianceWorker.shared.endAll()
+        case "savelayout": saveLayoutAsDefault()
         case "start":
             if let ws = current { AlliancePrime.shared.startRun(workspace: ws.path) }
         case "obey":

@@ -105,6 +105,50 @@ holds() {
     value "$1" "$2" | grep -qF -- "$3"
 }
 
+# hosts <file> <folder>: the worker has that folder among its counterparts
+hosts() {
+    n=$(count "$1" hosted)
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        is "$1" "hosted.$i" "$2" && return 0
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# until_hosts <file> <folder> [seconds]
+until_hosts() {
+    tries=$(( ${3:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        hosts "$1" "$2" && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
+# until_code <file> [seconds]: waits for a copy to have a code on show
+until_code() {
+    tries=$(( ${2:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        six_digits "$1" code && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
+# until_absent <file> <key path> [seconds]
+until_absent() {
+    tries=$(( ${3:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        absent "$1" "$2" && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
 # until_holds <file> <key path> <text> [seconds]: waits for the value to contain the text
 until_holds() {
     tries=$(( ${4:-10} * 4 ))
@@ -301,6 +345,7 @@ forming() {
     check "the prime is a prime and the worker a worker" test "$(value "$D/P2" role)$(value "$D/W2" role)" = primeworker
     check "the prime is connected to its worker" is "$D/P2" workers.0.connected true
     check "the prime knows the worker's system" is "$D/P2" workers.0.system macOS
+    check "the prime keeps the number on show beside its new worker, to be checked" is "$D/P2" formed.code "$(value "$D/W1" code)"
     check "the worker is connected to its prime" is "$D/W2" prime.connected true
     check "no code stays on show once allied" absent "$D/W2" code
     check "the worker notices that the prime has quit" is "$D/W3" prime.connected false
@@ -511,6 +556,9 @@ runs() {
     tell prime "alliance:check"
     sleep 3
     check "looking again starts nothing more" test "$(count "$W" terminals)$(count "$P" runs)" = 11
+    tell prime "alliance:counterpart $PORTDIR"
+    sleep 3
+    check "choosing the same counterpart again keeps its switch and its run" test "$(value "$P" counterparts.0.byItself)$(count "$P" runs)$(value "$P" counterparts.0.standing)" = true1working
 
     tell prime "alliance:end"
     until_is "$W" terminals.0.running false 10
@@ -585,8 +633,10 @@ runs() {
 
     # A run that falls silent. This worker reads every terminal as quiet for half an hour.
     releases example/lead2 v1.2.0 v1.1.0 v1.0.0
-    QUIET=1800 obeying worker "$W"
+    QUIET=1800
+    obeying worker "$W"
     worker=$LAST
+    QUIET=0
     sleep 2
     obeying prime "$P"
     prime=$LAST
@@ -601,6 +651,139 @@ runs() {
     tell worker quit
     finish "$prime" 15
     finish "$worker" 15
+}
+
+# What the owner is told about what happened while the prime's Utopia was
+# closed, and reading what a run said after it has ended.
+announcing() {
+    echo "What happened while the prime was closed"
+    D="$WORK/announcing"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    P="$D/P"
+    W="$D/W"
+    releases example/lead v0.9.1 v0.9.0
+    releases example/port v0.9.0
+    obeying worker "$W"
+    worker=$LAST
+    sleep 2
+    obeying prime "$P"
+    prime=$LAST
+    until_is "$P" workers.0.connected true 20
+    # An earlier phase may have left another workspace in front.
+    tell prime "switch:1"
+    sleep 3
+    tell prime "alliance:counterpart $PORTDIR"
+    until_is "$P" counterparts.0.standing behind 15
+    tell prime "alliance:byitself on"
+    tell prime "alliance:check"
+    check "a run starts, and the owner is told" until_is "$P" counterparts.0.standing working 20
+    check "once" test "$(noticed "$P" "lead: a port to 0.9.1 has started")" = 1
+    until_holds "$W" terminals.0.text "ARGS:" 10
+    tell prime quit
+    finish "$prime" 15
+
+    obeying prime "$P"
+    prime=$LAST
+    check "the prime comes back and finds the run working" until_is "$P" counterparts.0.standing working 20
+    sleep 2
+    check "what the owner was told is not told again" test "$(noticed "$P" "lead: a port to 0.9.1 has started")" = 0
+    tell prime quit
+    finish "$prime" 15
+
+    tell worker "alliance:stopall"
+    until_term "$W" "$PORTDIR" running false 10
+    obeying prime "$P"
+    prime=$LAST
+    check "a run that stopped while the prime was closed has stopped" until_is "$P" counterparts.0.standing stopped 20
+    tell prime "switch:1"
+    sleep 3
+    check "and the owner is told when the prime is opened" test "$(noticed "$P" "lead: the port on")" = 1
+    tell prime "pane:remoteClaude"
+    check "the pane shows that it has ended" until_is "$P" pane.state ended 15
+    tell prime "alliance:text $D/said"
+    check "with what it said, to be read" appears "$D/said" 5
+    check "which is the run's own text" grep -qF "ARGS: example/lead has published version 0.9.1." "$D/said"
+    tell prime quit
+    tell worker quit
+    finish "$prime" 15
+    finish "$worker" 15
+}
+
+# A worker that takes no more requests after three that did not finish.
+lockout() {
+    echo "Requests that do not finish"
+    D="$WORK/lockout"
+    mkdir -p "$D"
+    obeying shy "$D/W"
+    shy=$LAST
+    obeying asker "$D/P"
+    asker=$LAST
+    until_is "$D/W" role none 20
+    tell shy "alliance:accept on"
+    until_is "$D/W" listening true 10
+    for n in 1 2 3; do
+        tell asker "alliance:add 127.0.0.1"
+        until_code "$D/W" 10
+        tell asker "alliance:refuse"
+        until_absent "$D/W" code 10
+    done
+    check "after three requests that did not finish, the worker says it takes no more" until_holds "$D/W" problem "takes no more" 10
+    tell asker "alliance:add 127.0.0.1"
+    check "the next one is turned away" until_holds "$D/P" problem "That machine did not accept" 10
+    check "and is not shown" absent "$D/W" code
+    tell shy "alliance:accept off"
+    tell shy "alliance:accept on"
+    sleep 1
+    tell asker "alliance:add 127.0.0.1"
+    check "switched off and on, the worker takes requests again" until_code "$D/W" 10
+    tell asker quit
+    tell shy quit
+    finish "$asker" 15
+    finish "$shy" 15
+}
+
+# A worker leaves, and the same prime forms the alliance again.
+leaving() {
+    echo "Leaving, and forming again"
+    D="$WORK/leaving"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    P="$D/P"
+    W="$D/W"
+    releases example/lead v0.9.1 v0.9.0
+    releases example/port v0.9.1
+    obeying worker "$W"
+    worker=$LAST
+    sleep 2
+    obeying prime "$P"
+    prime=$LAST
+    until_is "$P" workers.0.connected true 20
+    tell prime "switch:1"
+    sleep 3
+    tell prime "alliance:counterpart $PORTDIR"
+    until_hosts "$W" "$PORTDIR" 10
+    tell prime "pane:alliance"
+    tell prime "pane:remoteClaude"
+    sleep 4
+    tell prime "alliance:savelayout"
+    tell worker "alliance:leave"
+    check "a worker that leaves forgets its prime" until_absent "$W" prime.name 10
+    check "and its counterparts" test "$(count "$W" hosted)" = 0
+    check "the prime sees the link go" until_is "$P" workers.0.connected false 10
+    tell prime "alliance:add 127.0.0.1"
+    check "asked again, the worker shows a request as it would for anybody" until_code "$W" 10
+    tell worker "alliance:allow"
+    check "allowed, the two are allied again" until_is "$P" workers.0.connected true 10
+    check "the prime still has the one worker" test "$(count "$P" workers)" = 1
+    check "and the worker has its counterpart back" until_hosts "$W" "$PORTDIR" 10
+    tell prime quit
+    tell worker quit
+    finish "$prime" 15
+    finish "$worker" 15
+    plutil -extract defaultLayout json -o "$D/layout.json" "$WORK/prime/state.json" 2>/dev/null
+    check "a layout saved for new workspaces keeps its ordinary panes" grep -q explorer "$D/layout.json"
+    check "but not the Alliance panes, which an older Utopia could not read" sh -c "! grep -qE 'alliance|remoteClaude' '$D/layout.json'"
 }
 
 fresh() {
@@ -629,6 +812,9 @@ wanted hosting && hosting
 wanted counterparts && counterparts
 wanted standing && standing
 wanted runs && runs
+wanted announcing && announcing
+wanted lockout && lockout
+wanted leaving && leaving
 
 echo
 if [ "$FAILED" -gt 0 ]; then

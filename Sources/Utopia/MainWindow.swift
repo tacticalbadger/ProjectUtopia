@@ -698,7 +698,15 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     func saveLayoutAsDefault() {
         guard let ws = current else { return }
-        state.file.defaultLayout = ws.snapshot()
+        // The Alliance panes are left out. They belong to one workspace's
+        // counterpart, not to every new workspace; and a Utopia from before
+        // Alliance cannot read a layout that names them, and would start
+        // with no settings at all if it met one here.
+        let layout = DockLayout(root: ws.snapshot())
+        for ref in layout.allTabs where ref.kind == .alliance || ref.kind == .remoteClaude {
+            layout.remove(ref)
+        }
+        state.file.defaultLayout = layout.root
         state.save()
         setStatus("New workspaces will start with this layout")
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.setStatus(nil) }

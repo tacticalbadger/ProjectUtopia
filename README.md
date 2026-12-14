@@ -185,6 +185,13 @@ are open, the connection is encrypted, and each end proves it is the copy
 the other agreed to. A worker has one prime and answers nobody else. Each
 copy's key stays on its own machine, in the keychain.
 
+Nobody clicks on the prime, so it keeps the number on show beside its new
+worker: if the worker never showed that number and waited for you, something
+else answered at that address, and you remove it. A request nobody allows
+runs out after five minutes. After three requests that did not finish, a
+worker takes no more until you switch **Accept an alliance** off and on:
+six digits are only as good as the number of tries somebody gets.
+
 **Counterparts.** In a workspace on the prime, choose **Add a Counterpart
 for…** in the Alliance pane and pick one of the folders the worker has open
 in Utopia. The worker lists its counterparts in its own pane, and starts

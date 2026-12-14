@@ -94,6 +94,16 @@ public enum WorkerRules {
         }
         return nil
     }
+
+    /// Whether a link that has just become allied is this worker's prime.
+    /// It is, if its key is the prime this worker knows; and a worker that
+    /// knows none takes only the one whose request its owner has just
+    /// allowed. So a worker that has left does not get its old prime back
+    /// from a link that was already on its way.
+    public static func takesPrime(key: String, known: String?, allowedByOwner: Bool) -> Bool {
+        if let known { return known == key }
+        return allowedByOwner
+    }
 }
 
 /// How many bytes of terminal text one message carries, before base64.
