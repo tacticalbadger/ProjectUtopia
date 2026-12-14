@@ -37,7 +37,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -53,6 +53,22 @@ const MAX_JSON: usize = 60_000;
 const REACH: Duration = Duration::from_secs(5);
 /// How often a listener looks whether it has been told to stop.
 const POLL: Duration = Duration::from_millis(100);
+/// The most a handshake message may be. Utopia's are under a hundred bytes.
+const SHAKE_FRAME: usize = 1024;
+
+/// What a caller is allowed before its request has been shown to the owner.
+pub(crate) struct Limits {
+    /// How long it has for each message, up to its code.
+    pub(crate) message: Duration,
+    /// How many callers may be at that stage at once.
+    pub(crate) callers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { message: Duration::from_secs(10), callers: 8 }
+    }
+}
 
 // ---------------------------------------------------------------- small parts
 
@@ -115,6 +131,18 @@ fn read_frame(from: &mut impl Read, most: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; length];
     from.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Until a link has shown its code, neither side waits long for the other.
+fn hurry(stream: &TcpStream, limit: Duration) {
+    let _ = stream.set_read_timeout(Some(limit));
+    let _ = stream.set_write_timeout(Some(limit));
+}
+
+/// From its code on, a link may be silent for as long as it likes. Writing
+/// keeps its limit: a side that stops reading is a side that has gone.
+fn settle(stream: &TcpStream) {
+    let _ = stream.set_read_timeout(None);
 }
 
 fn noise(private: &[u8]) -> Result<Builder<'_>, snow::Error> {
@@ -247,26 +275,36 @@ fn shaken(stream: TcpStream, state: HandshakeState) -> Option<Shaken> {
     Some(Shaken { secure: Secure { stream, noise: state.into_transport_mode().ok()? }, key, hash })
 }
 
-fn shake_as_prime(mut stream: TcpStream, private: &[u8]) -> Option<Shaken> {
-    let mut state = noise(private).ok()?.build_initiator().ok()?;
-    let mut scratch = [0u8; 1024];
-    let length = state.write_message(&[], &mut scratch).ok()?;
-    write_frame(&mut stream, &scratch[..length]).ok()?;
-    let second = read_frame(&mut stream, MAX_FRAME).ok()?;
-    state.read_message(&second, &mut scratch).ok()?;
-    let length = state.write_message(&[], &mut scratch).ok()?;
-    write_frame(&mut stream, &scratch[..length]).ok()?;
-    shaken(stream, state)
+/// The prime's half of the handshake. `worker` is the key of the worker this
+/// prime means to reach, when it knows one.
+fn shake_as_prime(mut stream: TcpStream, private: &[u8], worker: Option<&[u8]>) -> Result<Shaken, &'static str> {
+    const CLOSED: &str = "closed";
+    let mut state = noise(private).and_then(Builder::build_initiator).map_err(|_| CLOSED)?;
+    let mut scratch = [0u8; SHAKE_FRAME];
+    let length = state.write_message(&[], &mut scratch).map_err(|_| CLOSED)?;
+    write_frame(&mut stream, &scratch[..length]).map_err(|_| CLOSED)?;
+    let second = read_frame(&mut stream, SHAKE_FRAME).map_err(|_| CLOSED)?;
+    state.read_message(&second, &mut scratch).map_err(|_| CLOSED)?;
+    // The other side has now proved its key. If it is not the worker this
+    // prime knows, it is told nothing more, not even the prime's own key.
+    if let (Some(known), Some(shown)) = (worker, state.get_remote_static()) {
+        if known != shown {
+            return Err("other-worker");
+        }
+    }
+    let length = state.write_message(&[], &mut scratch).map_err(|_| CLOSED)?;
+    write_frame(&mut stream, &scratch[..length]).map_err(|_| CLOSED)?;
+    shaken(stream, state).ok_or(CLOSED)
 }
 
 fn shake_as_worker(mut stream: TcpStream, private: &[u8]) -> Option<Shaken> {
-    let mut state = noise(private).ok()?.build_responder().ok()?;
-    let mut scratch = [0u8; 1024];
-    let first = read_frame(&mut stream, MAX_FRAME).ok()?;
+    let mut state = noise(private).and_then(Builder::build_responder).ok()?;
+    let mut scratch = [0u8; SHAKE_FRAME];
+    let first = read_frame(&mut stream, SHAKE_FRAME).ok()?;
     state.read_message(&first, &mut scratch).ok()?;
     let length = state.write_message(&[], &mut scratch).ok()?;
     write_frame(&mut stream, &scratch[..length]).ok()?;
-    let third = read_frame(&mut stream, MAX_FRAME).ok()?;
+    let third = read_frame(&mut stream, SHAKE_FRAME).ok()?;
     state.read_message(&third, &mut scratch).ok()?;
     shaken(stream, state)
 }
@@ -339,14 +377,25 @@ fn allied(link: &Arc<Link>, out: Sender<Vec<u8>>, inbox: &Receiver<Signal>, key:
 // ------------------------------------------------------------------ the prime
 
 /// The prime's side of one link, on the link's own thread.
-fn ask(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, private: &[u8], hello: &Value, known: bool) -> Over {
+fn ask(
+    link: &Arc<Link>,
+    stream: TcpStream,
+    inbox: &Receiver<Signal>,
+    private: &[u8],
+    hello: &Value,
+    worker: Option<&[u8]>,
+) -> Over {
     const CLOSED: Over = Over::Refused("closed");
-    let Some(Shaken { mut secure, key, hash }) = shake_as_prime(stream, private) else { return CLOSED };
-    if known {
+    let Shaken { mut secure, key, hash } = match shake_as_prime(stream, private, worker) {
+        Ok(shaken) => shaken,
+        Err(reason) => return Over::Refused(reason),
+    };
+    if worker.is_some() {
         if secure.say(&json!({ "hello": hello })).is_none() {
             return CLOSED;
         }
         let Some(theirs) = secure.hear().as_ref().and_then(greeting) else { return CLOSED };
+        settle(&secure.stream);
         let Some(out) = carry(secure, link) else { return CLOSED };
         return allied(link, out, inbox, &key, theirs);
     }
@@ -355,6 +404,9 @@ fn ask(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, private: &
         return CLOSED;
     }
     let Some(reply) = secure.hear() else { return CLOSED };
+    if reply["form"] == "refused" && reply["reason"] == "allied-already" {
+        return Over::Refused("allied-already");
+    }
     if reply["form"] != "nonce" {
         return CLOSED;
     }
@@ -362,6 +414,7 @@ fn ask(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, private: &
     if secure.say(&json!({"form": "reveal", "nonce": hex(&mine)})).is_none() {
         return CLOSED;
     }
+    settle(&secure.stream);
     event(link.id, "code", json!({"code": code(&hash, &mine, &nonce), "key": hex(&key), "hello": theirs}));
     let Some(out) = carry(secure, link) else { return CLOSED };
     loop {
@@ -409,8 +462,52 @@ fn reach(host: &str, port: u16) -> Result<TcpStream, String> {
 struct Home {
     private: Vec<u8>,
     hello: Value,
+    limits: Limits,
     /// The prime this worker is allied to. Set when the owner allows one.
     prime: Mutex<Option<Vec<u8>>>,
+    /// Whether a request is before the owner. One is, at the most.
+    asked: Mutex<bool>,
+    /// How many callers have not yet shown a code or proved to be the prime.
+    hearing: AtomicUsize,
+}
+
+/// A caller's place among those a worker is still hearing out.
+struct Hearing(Arc<Home>);
+
+impl Hearing {
+    fn take(home: &Arc<Home>) -> Option<Hearing> {
+        if home.hearing.fetch_add(1, Ordering::SeqCst) >= home.limits.callers {
+            home.hearing.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Hearing(home.clone()))
+    }
+}
+
+impl Drop for Hearing {
+    fn drop(&mut self) {
+        self.0.hearing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The one place a worker has for a request to form an alliance.
+struct Asked<'a>(&'a Home);
+
+impl<'a> Asked<'a> {
+    fn take(home: &'a Home) -> Option<Self> {
+        let mut asked = home.asked.lock().unwrap();
+        if *asked {
+            return None;
+        }
+        *asked = true;
+        Some(Asked(home))
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        *self.0.asked.lock().unwrap() = false;
+    }
 }
 
 pub(crate) struct Listener {
@@ -421,20 +518,43 @@ pub(crate) struct Listener {
 }
 
 /// The worker's side of one link, on the link's own thread.
-fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &Home) -> Over {
+fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &Home, heard: Hearing) -> Over {
     let Some(Shaken { mut secure, key, hash }) = shake_as_worker(stream, &home.private) else { return Over::Quiet };
+    // A worker with a prime answers nobody else, and tells them nothing.
+    if home.prime.lock().unwrap().as_ref().is_some_and(|prime| *prime != key) {
+        return Over::Quiet;
+    }
     let Some(opening) = secure.hear() else { return Over::Quiet };
-    if home.prime.lock().unwrap().is_some() {
-        let Some(theirs) = greeting(&opening).filter(|_| opening.get("form").is_none()) else { return Over::Quiet };
+    let forming = opening["form"] == "commit";
+    // Whether the caller is this worker's prime, and whether it may ask to
+    // become it, are settled in one look, so two callers cannot both pass.
+    let asked = {
+        let prime = home.prime.lock().unwrap();
+        match prime.as_ref() {
+            Some(prime) if *prime != key => return Over::Quiet,
+            Some(_) => None,
+            None if !forming => return Over::Quiet,
+            None => match Asked::take(home) {
+                Some(asked) => Some(asked),
+                None => return Over::Quiet,
+            },
+        }
+    };
+    let Some(asked) = asked else {
+        if forming {
+            // Its prime, which has forgotten this worker.
+            let _ = secure.say(&json!({"form": "refused", "reason": "allied-already"}));
+            return Over::Quiet;
+        }
+        let Some(theirs) = greeting(&opening) else { return Over::Quiet };
         if secure.say(&json!({ "hello": home.hello })).is_none() {
             return Over::Quiet;
         }
+        settle(&secure.stream);
+        drop(heard);
         let Some(out) = carry(secure, link) else { return Over::Quiet };
         return allied(link, out, inbox, &key, theirs);
-    }
-    if opening["form"] != "commit" {
-        return Over::Quiet;
-    }
+    };
     let (Some(theirs), Some(commitment)) = (greeting(&opening), opening["commit"].as_str().and_then(unhex32)) else {
         return Over::Quiet;
     };
@@ -447,6 +567,8 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
     if !commitment_holds(&commitment, &revealed) {
         return Over::Quiet;
     }
+    settle(&secure.stream);
+    drop(heard);
     link.asking.store(true, Ordering::SeqCst);
     event(link.id, "code", json!({"code": code(&hash, &revealed, &mine), "key": hex(&key), "hello": theirs}));
     let Some(out) = carry(secure, link) else { return Over::Gone };
@@ -457,7 +579,10 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
             if out.send(json!({"form": "allowed"}).to_string().into_bytes()).is_err() {
                 return Over::Gone;
             }
+            // From here this worker has a prime; only then is its place for
+            // a request given up, so nobody else is shown in between.
             *home.prime.lock().unwrap() = Some(key.clone());
+            drop(asked);
             allied(link, out, inbox, &key, theirs)
         }
         Ok(Signal::Allow(false)) => {
@@ -476,16 +601,25 @@ fn receive(stream: TcpStream, home: &Arc<Home>) {
         return;
     }
     let _ = stream.set_nodelay(true);
+    hurry(&stream, home.limits.message);
+    // With too many callers being heard already, this one is hung up on.
+    let Some(heard) = Hearing::take(home) else { return };
     let Ok((link, inbox)) = new_link(&stream, Some(home.clone())) else { return };
     let home = home.clone();
     thread::spawn(move || {
-        let over = answer(&link, stream, &inbox, &home);
+        let over = answer(&link, stream, &inbox, &home, heard);
         finish(&link, over);
     });
 }
 
 /// Opens the port and answers whoever calls, until `shut`.
-pub(crate) fn open(port: u16, private: Vec<u8>, hello: Value, prime: Option<Vec<u8>>) -> Result<Arc<Listener>, String> {
+pub(crate) fn open(
+    port: u16,
+    private: Vec<u8>,
+    hello: Value,
+    prime: Option<Vec<u8>>,
+    limits: Limits,
+) -> Result<Arc<Listener>, String> {
     let socket = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("port {port} could not be opened: {e}"))?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -493,7 +627,14 @@ pub(crate) fn open(port: u16, private: Vec<u8>, hello: Value, prime: Option<Vec<
         port,
         stop: AtomicBool::new(false),
         thread: Mutex::new(None),
-        home: Arc::new(Home { private, hello, prime: Mutex::new(prime) }),
+        home: Arc::new(Home {
+            private,
+            hello,
+            limits,
+            prime: Mutex::new(prime),
+            asked: Mutex::new(false),
+            hearing: AtomicUsize::new(0),
+        }),
     });
     let me = listener.clone();
     let accepting = thread::spawn(move || {
@@ -573,7 +714,7 @@ pub fn listen(a: &Value) -> CallResult {
     if one.is_some() {
         return Err("this copy is accepting an alliance already".into());
     }
-    let opened = open(port, private, hello, prime)?;
+    let opened = open(port, private, hello, prime, Limits::default())?;
     let port = opened.port;
     *one = Some(opened);
     Ok(json!({ "port": port }))
@@ -596,10 +737,11 @@ pub fn connect(a: &Value) -> CallResult {
     let worker = key_arg(a, "worker")?;
     let stream = reach(host, port)?;
     let _ = stream.set_nodelay(true);
+    hurry(&stream, Limits::default().message);
     let (link, inbox) = new_link(&stream, None).map_err(|e| e.to_string())?;
     let id = link.id;
     thread::spawn(move || {
-        let over = ask(&link, stream, &inbox, &private, &hello, worker.is_some());
+        let over = ask(&link, stream, &inbox, &private, &hello, worker.as_deref());
         finish(&link, over);
     });
     Ok(json!({ "link": id }))
@@ -697,7 +839,12 @@ mod tests {
     }
 
     fn worker(me: &Side, prime: Option<&str>) -> Arc<Listener> {
-        open(0, unhex(&me.private).unwrap(), json!({"name": "the worker"}), prime.map(|p| unhex(p).unwrap())).unwrap()
+        worker_with(me, prime, Limits::default())
+    }
+
+    fn worker_with(me: &Side, prime: Option<&str>, limits: Limits) -> Arc<Listener> {
+        let prime = prime.map(|p| unhex(p).unwrap());
+        open(0, unhex(&me.private).unwrap(), json!({"name": "the worker"}), prime, limits).unwrap()
     }
 
     fn call(me: &Side, port: u16, worker: Option<&str>) -> u64 {
@@ -810,5 +957,181 @@ mod tests {
     fn a_reveal_that_does_not_match_its_commitment_is_refused() {
         assert!(!commitment_holds(&sha256(b"a"), b"b"));
         assert!(commitment_holds(&sha256(b"a"), b"a"));
+    }
+
+    fn any_from<'a>(key: &'a str) -> impl Fn(&Value) -> bool + 'a {
+        move |e| e["kind"] == "alliance" && e["key"] == key
+    }
+
+    const A_MOMENT: Duration = Duration::from_millis(400);
+
+    #[test]
+    fn a_worker_with_a_prime_answers_only_that_prime() {
+        let mut events = listen_for_events();
+        let (a, b, w) = (side(), side(), side());
+        let listener = worker(&w, Some(&a.public));
+        // A stranger, whether it claims to know the worker or asks to form.
+        let claiming = call(&b, listener.port, Some(&w.public));
+        assert_eq!(events.wait("the stranger's refusal", of_link(claiming, "refused"))["reason"], "closed");
+        let asking = call(&b, listener.port, None);
+        assert_eq!(events.wait("the stranger's second refusal", of_link(asking, "refused"))["reason"], "closed");
+        events.none("an event on the worker for the stranger", A_MOMENT, any_from(&b.public));
+        // Its prime.
+        let known = call(&a, listener.port, Some(&w.public));
+        events.wait("allied on the prime", of_link(known, "allied"));
+        let at_worker = events.wait("allied on the worker", from_key(&a.public, "allied"))["link"].as_u64().unwrap();
+        events.none("a code", A_MOMENT, |e| e["event"] == "code" && (e["link"] == known || e["link"] == at_worker));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_prime_refuses_a_worker_whose_key_changed() {
+        let mut events = listen_for_events();
+        let (p, w, other) = (side(), side(), side());
+        let listener = worker(&w, Some(&p.public));
+        let link = call(&p, listener.port, Some(&other.public));
+        assert_eq!(events.wait("the refusal", of_link(link, "refused"))["reason"], "other-worker");
+        events.none("an alliance on the worker", A_MOMENT, any_from(&p.public));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_prime_that_forgot_its_worker_is_told() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, Some(&p.public));
+        let link = call(&p, listener.port, None);
+        assert_eq!(events.wait("the refusal", of_link(link, "refused"))["reason"], "allied-already");
+        events.none("an event on the worker", A_MOMENT, any_from(&p.public));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_second_request_while_one_waits_is_turned_away() {
+        let mut events = listen_for_events();
+        let (p, q, w) = (side(), side(), side());
+        let listener = worker(&w, None);
+        let (first, at_worker, _, _) = request(&mut events, &p, listener.port);
+        let second = call(&q, listener.port, None);
+        assert_eq!(events.wait("the second's refusal", of_link(second, "refused"))["reason"], "closed");
+        events.none("a code for the second", A_MOMENT, any_from(&q.public));
+        allow(&json!({"link": at_worker, "allow": true})).unwrap();
+        events.wait("allied on the prime", of_link(first, "allied"));
+        events.wait("allied on the worker", of_link(at_worker, "allied"));
+        // Now it has a prime, and shows nobody else's request.
+        let late = call(&q, listener.port, None);
+        assert_eq!(events.wait("the late one's refusal", of_link(late, "refused"))["reason"], "closed");
+        events.none("a code for the late one", A_MOMENT, any_from(&q.public));
+        shut(&listener);
+    }
+
+    #[test]
+    fn a_request_that_goes_away_is_reported() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        let (at_prime, at_worker, _, _) = request(&mut events, &p, listener.port);
+        close(&json!({"link": at_prime})).unwrap();
+        events.wait("word that it went", of_link(at_worker, "gone"));
+        assert!(allow(&json!({"link": at_worker, "allow": true})).is_err());
+        // The prime that closed its own request is told nothing, and may ask again.
+        events.none("a refusal the prime caused itself", A_MOMENT, of_link(at_prime, "refused"));
+        request(&mut events, &p, listener.port);
+        shut(&listener);
+    }
+
+    #[test]
+    fn an_answer_is_taken_only_for_a_request_on_show() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        let (at_prime, at_worker, _, _) = request(&mut events, &p, listener.port);
+        assert!(allow(&json!({"link": at_prime, "allow": true})).is_err());
+        assert!(allow(&json!({"link": 0, "allow": true})).is_err());
+        allow(&json!({"link": at_worker, "allow": true})).unwrap();
+        events.wait("allied on the worker", of_link(at_worker, "allied"));
+        assert!(allow(&json!({"link": at_worker, "allow": true})).is_err());
+        shut(&listener);
+    }
+
+    fn links_of(listener: &Listener) -> usize {
+        let all = links().lock().unwrap();
+        all.values().filter(|link| link.home.as_ref().is_some_and(|home| Arc::ptr_eq(home, &listener.home))).count()
+    }
+
+    #[test]
+    fn a_caller_that_is_not_utopia_is_dropped() {
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let listener = worker(&w, None);
+        let mut other = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+        other.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        other.write_all(&[0x41; 64]).unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(other.read_to_end(&mut rest).expect("the end of the stream"), 0);
+        // Nothing of it is left, so nothing was or will be reported for it.
+        let until = Instant::now() + Duration::from_secs(2);
+        while links_of(&listener) > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(links_of(&listener), 0);
+        request(&mut events, &p, listener.port);
+        shut(&listener);
+    }
+
+    #[test]
+    fn unlisten_closes_the_port_and_its_links() {
+        // The one test that uses the copy's own listener, as the app does.
+        let mut events = listen_for_events();
+        let (p, w) = (side(), side());
+        let asked = json!({"port": 0, "private": w.private, "hello": {"name": "the worker"}});
+        let port = listen(&asked).unwrap()["port"].as_u64().unwrap() as u16;
+        assert!(listen(&asked).is_err(), "a second call while listening");
+        let (at_prime, at_worker) = form(&mut events, &p, port);
+        unlisten(&json!({})).unwrap();
+        events.wait("the end on the worker", of_session(at_worker, "exit"));
+        events.wait("the end on the prime", of_session(at_prime, "exit"));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        unlisten(&json!({})).unwrap();
+    }
+
+    #[test]
+    fn connecting_to_nothing_fails_within_the_time_limit() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p = side();
+        let started = Instant::now();
+        let tried = connect(&json!({"host": "127.0.0.1", "port": port, "private": p.private, "hello": {}}));
+        assert!(tried.unwrap_err().contains("could not be reached"));
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_caller_that_says_nothing_is_dropped() {
+        let w = side();
+        let listener = worker_with(&w, None, Limits { message: Duration::from_millis(200), callers: 8 });
+        let mut silent = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+        silent.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(silent.read_to_end(&mut rest).expect("the end of the stream"), 0);
+        shut(&listener);
+    }
+
+    #[test]
+    fn only_so_many_callers_are_heard_at_once() {
+        let w = side();
+        let listener = worker_with(&w, None, Limits { message: Duration::from_secs(4), callers: 2 });
+        let silent: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(("127.0.0.1", listener.port)).unwrap()).collect();
+        let until = Instant::now() + Duration::from_secs(2);
+        while listener.home.hearing.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(listener.home.hearing.load(Ordering::SeqCst), 2);
+        // The third is hung up on at once, long before the others run out of time.
+        let mut third = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+        third.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(third.read_to_end(&mut rest).expect("the end of the stream"), 0);
+        drop(silent);
+        shut(&listener);
     }
 }
