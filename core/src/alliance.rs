@@ -846,8 +846,14 @@ mod tests {
         worker_with(me, prime, Limits::default())
     }
 
+    /// Tests run side by side and each asks the system for a free port. A
+    /// test that needs a port to stay closed holds this for writing, so that
+    /// no other test is handed the port it has just given up.
+    static PORTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     fn worker_with(me: &Side, prime: Option<&str>, limits: Limits) -> Arc<Listener> {
         let prime = prime.map(|p| unhex(p).unwrap());
+        let _opening = PORTS.read().unwrap();
         open(0, unhex(&me.private).unwrap(), json!({"name": "the worker"}), prime, limits).unwrap()
     }
 
@@ -1093,9 +1099,13 @@ mod tests {
         let mut events = listen_for_events();
         let (p, w) = (side(), side());
         let asked = json!({"port": 0, "private": w.private, "hello": {"name": "the worker"}});
-        let port = listen(&asked).unwrap()["port"].as_u64().unwrap() as u16;
+        let port = {
+            let _opening = PORTS.read().unwrap();
+            listen(&asked).unwrap()["port"].as_u64().unwrap() as u16
+        };
         assert!(listen(&asked).is_err(), "a second call while listening");
         let (at_prime, at_worker) = form(&mut events, &p, port);
+        let _closed = PORTS.write().unwrap();
         unlisten(&json!({})).unwrap();
         events.wait("the end on the worker", of_session(at_worker, "exit"));
         events.wait("the end on the prime", of_session(at_prime, "exit"));
@@ -1105,6 +1115,7 @@ mod tests {
 
     #[test]
     fn connecting_to_nothing_fails_within_the_time_limit() {
+        let _closed = PORTS.write().unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let p = side();
         let started = Instant::now();
