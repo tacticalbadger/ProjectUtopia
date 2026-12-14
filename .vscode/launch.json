@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectUtopia}",
+            "name": "Debug Utopia",
+            "target": "Utopia",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug Utopia"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectUtopia}",
+            "name": "Release Utopia",
+            "target": "Utopia",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release Utopia"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectUtopia}",
+            "name": "Debug UtopiaChecks",
+            "target": "UtopiaChecks",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug UtopiaChecks"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ProjectUtopia}",
+            "name": "Release UtopiaChecks",
+            "target": "UtopiaChecks",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release UtopiaChecks"
+        }
+    ]
+}
