@@ -26,6 +26,7 @@
 //!   {"kind":"alliance","link":7,"event":"allied","key":"…","hello":{…}}
 //!   {"kind":"alliance","link":7,"event":"refused","reason":"refused"}     (prime)
 //!   {"kind":"alliance","link":7,"event":"gone"}                           (worker)
+//! Each also has "side": "prime" or "worker", the side this copy is on.
 //! Once allied, the link is session 7: `rpc.send` and `rpc.stop` serve it,
 //! and its messages and its end arrive as any session's do.
 
@@ -154,12 +155,6 @@ fn greeting(message: &Value) -> Option<Value> {
     message.get("hello").filter(|hello| hello.is_object()).cloned()
 }
 
-fn event(link: u64, name: &str, mut more: Value) {
-    more["kind"] = json!("alliance");
-    more["link"] = json!(link);
-    more["event"] = json!(name);
-    rpc::emit(more);
-}
 
 // ---------------------------------------------------------------------- links
 
@@ -204,6 +199,15 @@ fn new_link(stream: &TcpStream, home: Option<Arc<Home>>) -> io::Result<(Arc<Link
     Ok((link, inbox))
 }
 
+/// Reports what happened to a link, and on which side of it this copy is.
+fn event(link: &Link, name: &str, mut more: Value) {
+    more["kind"] = json!("alliance");
+    more["link"] = json!(link.id);
+    more["event"] = json!(name);
+    more["side"] = json!(if link.home.is_some() { "worker" } else { "prime" });
+    rpc::emit(more);
+}
+
 /// Ends a link from this side. Whatever its thread is waiting for fails.
 fn end(link: &Link) {
     link.closed.store(true, Ordering::SeqCst);
@@ -234,8 +238,8 @@ fn finish(link: &Link, over: Over) {
         return;
     }
     match over {
-        Over::Refused(reason) => event(link.id, "refused", json!({ "reason": reason })),
-        Over::Gone => event(link.id, "gone", json!({})),
+        Over::Refused(reason) => event(link, "refused", json!({ "reason": reason })),
+        Over::Gone => event(link, "gone", json!({})),
         Over::Done | Over::Quiet | Over::Answered => {}
     }
 }
@@ -362,7 +366,7 @@ fn allied(link: &Arc<Link>, out: Sender<Vec<u8>>, inbox: &Receiver<Signal>, key:
         }),
         Box::new(move || end(&closer)),
     );
-    event(id, "allied", json!({"key": hex(key), "hello": hello}));
+    event(link, "allied", json!({"key": hex(key), "hello": hello}));
     for signal in inbox.iter() {
         match signal {
             Signal::Peer(message) => rpc::deliver(id, message),
@@ -415,7 +419,7 @@ fn ask(
         return CLOSED;
     }
     settle(&secure.stream);
-    event(link.id, "code", json!({"code": code(&hash, &mine, &nonce), "key": hex(&key), "hello": theirs}));
+    event(link, "code", json!({"code": code(&hash, &mine, &nonce), "key": hex(&key), "hello": theirs}));
     let Some(out) = carry(secure, link) else { return CLOSED };
     loop {
         match inbox.recv() {
@@ -570,7 +574,7 @@ fn answer(link: &Arc<Link>, stream: TcpStream, inbox: &Receiver<Signal>, home: &
     settle(&secure.stream);
     drop(heard);
     link.asking.store(true, Ordering::SeqCst);
-    event(link.id, "code", json!({"code": code(&hash, &revealed, &mine), "key": hex(&key), "hello": theirs}));
+    event(link, "code", json!({"code": code(&hash, &revealed, &mine), "key": hex(&key), "hello": theirs}));
     let Some(out) = carry(secure, link) else { return Over::Gone };
     let answer = inbox.recv();
     link.asking.store(false, Ordering::SeqCst);
@@ -884,12 +888,16 @@ mod tests {
         assert_eq!(asked["code"], shown["code"]);
         assert_eq!(shown["key"], w.public.as_str());
         assert_eq!(asked["key"], p.public.as_str());
+        assert_eq!(shown["side"], "prime");
+        assert_eq!(asked["side"], "worker");
         assert_eq!(shown["hello"], json!({"name": "the worker"}));
         assert_eq!(asked["hello"], json!({"name": "the prime"}));
 
         allow(&json!({"link": at_worker, "allow": true})).unwrap();
         let on_prime = events.wait("allied on the prime", of_link(at_prime, "allied"));
         let on_worker = events.wait("allied on the worker", of_link(at_worker, "allied"));
+        assert_eq!(on_prime["side"], "prime");
+        assert_eq!(on_worker["side"], "worker");
         assert_eq!(on_prime["hello"], json!({"name": "the worker"}));
         assert_eq!(on_prime["key"], w.public.as_str());
         assert_eq!(on_worker["hello"], json!({"name": "the prime"}));
