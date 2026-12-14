@@ -17,14 +17,19 @@ let package = Package(
         // The checks made on a downloaded update. They are a module of their
         // own so that UtopiaChecks can run them without the rest of the app.
         .target(name: "UtopiaUpdate", path: "Sources/UtopiaUpdate"),
-        // `swift run UtopiaChecks` tests UtopiaUpdate. It is a plain program
+        // The rules of an alliance that need no window: where a port stands,
+        // when a run starts, what a worker allows, what is saved.
+        .target(name: "UtopiaAlliance", path: "Sources/UtopiaAlliance"),
+        // `swift run UtopiaChecks` tests UtopiaUpdate and UtopiaAlliance. It is a plain program
         // because the Command Line Tools alone cannot build Swift's test targets reliably.
-        .executableTarget(name: "UtopiaChecks", dependencies: ["UtopiaUpdate"], path: "Sources/UtopiaChecks"),
+        .executableTarget(
+            name: "UtopiaChecks", dependencies: ["UtopiaUpdate", "UtopiaAlliance"], path: "Sources/UtopiaChecks"),
         .executableTarget(
             name: "Utopia",
             dependencies: [
                 "CUtopiaCore",
                 "UtopiaUpdate",
+                "UtopiaAlliance",
                 .product(name: "SwiftTerm", package: "SwiftTerm"),
             ],
             path: "Sources/Utopia",

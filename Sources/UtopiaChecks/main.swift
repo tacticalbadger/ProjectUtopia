@@ -1,5 +1,5 @@
 // Tests for UtopiaUpdate, the checks made on a downloaded update before it
-// is installed. Run them with
+// is installed, and (in AllianceChecks.swift) for UtopiaAlliance. Run them with
 //
 //     swift run UtopiaChecks
 //
@@ -353,6 +353,8 @@ if let signed = ProcessInfo.processInfo.environment["UTOPIA_CHECKS_SIGNED_APP"] 
 } else {
     print("  skip  three checks that need a developer-signed app (see the top of this file)")
 }
+
+allianceChecks()
 
 print()
 if failures > 0 {
