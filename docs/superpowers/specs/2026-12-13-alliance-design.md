@@ -79,7 +79,9 @@ workspace). The default:
 
 A run is the pane "Claude on <worker>" started with that instruction. It is
 over when its draft is waiting or its program ends; the pane stays until the
-owner closes it, so what Claude said can be read and answered.
+owner closes it, so what Claude said can be read and answered. Closing it
+asks whether to end the session on the worker too. A session left from one
+version's run is ended when the next version's run starts.
 
 The prime posts a notification when a run starts, needs the owner, has a
 draft waiting or stops. The owner publishes the draft on GitHub; the status
@@ -89,11 +91,16 @@ There is one run by itself for a workspace and a version. After "needs you"
 or "stopped" nothing starts again by itself; the row offers "Run Again". A
 row whose switch is off offers "Start a Port Now" when it is behind.
 
-The owner can also open "Claude on <worker>" by hand, with no instruction.
-That is not a run. No run starts in a counterpart whose pane is open.
+The owner can also start "Claude on <worker>" by hand, with no instruction.
+That is not a run. No run starts in a counterpart while a session the owner
+started is still going. Showing the pane starts nothing by itself.
 
 ## Rules
 
+- **Every copy of Utopia has Alliance, on every system, and can be a prime
+  or a worker.** The owner chooses which, in the Alliance pane. A copy is
+  one or the other at a time. The sketches above show a Mac as prime and a
+  PC as worker only because that is the owner's first use.
 - **One port, 8867 over TCP**, open on the worker only while "Accept an
   alliance" is on. The switch is off until the owner turns it on.
 - **The worker agrees to its prime once.** Each copy of Utopia makes a key of
