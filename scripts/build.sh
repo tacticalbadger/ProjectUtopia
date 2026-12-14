@@ -188,6 +188,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <string>Utopia opens the folders you choose, and the terminal and git commands you run in it work on their files.</string>
     <key>NSNetworkVolumesUsageDescription</key>
     <string>Utopia opens the folders you choose, and the terminal and git commands you run in it work on their files.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Utopia connects to the copy of Utopia on another of your machines when the two are in an alliance.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>A program you ran in Utopia's terminal wants to control another app.</string>
 </dict>

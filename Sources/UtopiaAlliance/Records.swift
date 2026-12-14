@@ -106,12 +106,15 @@ public struct AllianceState: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        accepting = try c.decodeIfPresent(Bool.self, forKey: .accepting) ?? false
-        prime = try c.decodeIfPresent(PrimeRecord.self, forKey: .prime)
-        workers = try c.decodeIfPresent([WorkerRecord].self, forKey: .workers) ?? []
-        counterparts = try c.decodeIfPresent([CounterpartRecord].self, forKey: .counterparts) ?? []
-        hosted = try c.decodeIfPresent([String].self, forKey: .hosted) ?? []
-        runs = try c.decodeIfPresent([RunRecord].self, forKey: .runs) ?? []
-        instruction = try c.decodeIfPresent(String.self, forKey: .instruction) ?? RunRules.defaultInstruction
+        // A part that cannot be read is left at its default, as a missing one
+        // is: the app's whole state is in one file, and one bad entry here
+        // must not cost the rest.
+        accepting = (try? c.decodeIfPresent(Bool.self, forKey: .accepting)) ?? false
+        prime = try? c.decodeIfPresent(PrimeRecord.self, forKey: .prime)
+        workers = (try? c.decodeIfPresent([WorkerRecord].self, forKey: .workers)) ?? []
+        counterparts = (try? c.decodeIfPresent([CounterpartRecord].self, forKey: .counterparts)) ?? []
+        hosted = (try? c.decodeIfPresent([String].self, forKey: .hosted)) ?? []
+        runs = (try? c.decodeIfPresent([RunRecord].self, forKey: .runs)) ?? []
+        instruction = (try? c.decodeIfPresent(String.self, forKey: .instruction)) ?? RunRules.defaultInstruction
     }
 }

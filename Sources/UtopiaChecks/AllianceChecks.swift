@@ -253,6 +253,14 @@ func allianceChecks() {
         try expectEqual(try JSONDecoder().decode(AllianceState.self, from: Data("{}".utf8)), AllianceState())
     }
 
+    check("a part of the saved state that cannot be read does not cost the rest") {
+        let saved = #"{"accepting": true, "workers": [{"id": 7}], "prime": "nobody", "hosted": ["/p"], "instruction": 5}"#
+        var wanted = AllianceState()
+        wanted.accepting = true
+        wanted.hosted = ["/p"]
+        try expectEqual(try JSONDecoder().decode(AllianceState.self, from: Data(saved.utf8)), wanted)
+    }
+
     check("state is read back as it was saved") {
         var s = AllianceState()
         s.accepting = true

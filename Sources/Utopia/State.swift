@@ -1,4 +1,5 @@
 import AppKit
+import UtopiaAlliance
 
 /// Text colours chosen by hand, the way a terminal profile works. When
 /// enabled they replace the theme's own text, background, cursor and selection.
@@ -93,6 +94,8 @@ struct StateFile: Codable {
     var active: String?
     var defaultLayout: DockNode?
     var windowFrame: String?
+    /// This copy's alliance: its role, who it is allied to, and its counterparts.
+    var alliance = AllianceState()
 }
 
 extension Notification.Name {

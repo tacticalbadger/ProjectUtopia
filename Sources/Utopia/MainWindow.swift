@@ -1151,6 +1151,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                    let scroll = scroller(in: ws.paneView(for: ref)), let document = scroll.documentView {
                     document.scroll(NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentSize.height)))
                 }
+            case "alliance": allianceStep(arg)
             case "wait": delay = Double(arg) ?? 1
             case "snapshot": snapshot(to: arg)
             case "quit":

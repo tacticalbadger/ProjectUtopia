@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Keymap.shared.register(menu: menu)
         controller.show()
         Updater.shared.start()
+        Alliance.shared.start()
         // A scripted check run stays in the background instead of taking the keyboard.
         let scripted = ProcessInfo.processInfo.environment["UTOPIA_RUN"] != nil
         if !scripted { NSApp.activate(ignoringOtherApps: true) }

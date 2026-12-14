@@ -23,9 +23,18 @@ final class Transport {
         Transport.live[id] = self
     }
 
+    /// What the core reports about alliance links that are not yet sessions.
+    static var onAllianceEvent: (([String: Any]) -> Void)?
+
+    /// A session the core opened itself: an alliance link, once it is allied.
+    static func adopt(session: Int) -> Transport {
+        install()
+        return Transport(id: session)
+    }
+
     /// Events come from the core's reader threads; they are parsed off the
     /// main thread and delivered on it, in order.
-    private static func install() {
+    static func install() {
         guard !installed else { return }
         installed = true
         utopia_set_event_handler { pointer in
@@ -39,6 +48,10 @@ final class Transport {
     }
 
     private static func route(_ event: [String: Any]) {
+        if event["kind"] as? String == "alliance" {
+            onAllianceEvent?(event)
+            return
+        }
         guard let id = event["session"] as? Int, let transport = live[id] else { return }
         switch event["kind"] as? String {
         case "message":
