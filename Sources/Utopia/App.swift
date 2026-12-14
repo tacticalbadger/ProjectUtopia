@@ -277,6 +277,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        top("Alliance") { m in
+            m.add("Show Alliance") { c.showPane(.alliance) }
+        }
+
         top("Window") { m in
             m.addItem(standard("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
             m.addItem(standard("Zoom", #selector(NSWindow.performZoom(_:))))

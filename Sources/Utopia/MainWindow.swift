@@ -44,6 +44,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var pollTimer: Timer?
     private var chromePending = false
     private var settingsWindow: NSWindow?
+    private var allianceWindow: NSWindow?
     private var monitor: Any?
 
     private var state: AppState { .shared }
@@ -572,6 +573,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             ws.showTool(kind)
         } else if kind == .settings {
             showSettingsWindow()
+        } else if kind == .alliance {
+            showAllianceWindow()
         } else {
             NSSound.beep()
         }
@@ -589,6 +592,28 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             settingsWindow = w
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// An alliance is this copy's, not a workspace's, so its pane can be
+    /// shown with no workspace open too.
+    private func showAllianceWindow() {
+        if allianceWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            w.title = "Alliance"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: AllianceView(alliance: .shared, pane: AlliancePaneModel()))
+            w.center()
+            allianceWindow = w
+        }
+        allianceWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// The kind of pane in front, for checks: the active pane of the
+    /// workspace, or the Alliance window when no workspace is open.
+    var paneShowing: String? {
+        if let ws = current { return ws.activeDock.activePane?.kind.rawValue }
+        return allianceWindow?.isVisible == true ? PaneKind.alliance.rawValue : nil
     }
 
     func openPath(_ path: String) {

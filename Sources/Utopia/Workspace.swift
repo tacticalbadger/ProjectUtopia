@@ -659,6 +659,7 @@ enum PaneFactory {
         case .problems: return ProblemsPane(workspace: workspace, ref: ref)
         case .output: return OutputPane(workspace: workspace, ref: ref)
         case .debug: return DebugPane(workspace: workspace, ref: ref)
+        case .alliance: return AlliancePane(workspace: workspace, ref: ref)
         }
     }
 }

@@ -1,0 +1,245 @@
+import AppKit
+import SwiftUI
+import UtopiaAlliance
+
+/// What one Alliance pane keeps for itself: what is typed but not yet
+/// entered, and a count that redraws it when the theme changes.
+final class AlliancePaneModel: ObservableObject {
+    @Published var addresses: [String: String] = [:]
+    @Published var revision = 0
+    private var observer: NSObjectProtocol?
+
+    init() {
+        observer = NotificationCenter.default.addObserver(forName: .themeChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.revision += 1
+        }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+}
+
+struct AllianceView: View {
+    @ObservedObject var alliance: Alliance
+    @ObservedObject var pane: AlliancePaneModel
+
+    private var role: AllianceState.Role { alliance.state.role }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Alliance").font(.system(size: 15, weight: .semibold)).foregroundColor(.theme(.fg))
+                    Spacer()
+                    Text(heading).font(.system(size: 12)).foregroundColor(.theme(.muted))
+                }
+                switch role {
+                case .none: neither
+                case .prime: prime
+                case .worker: worker
+                }
+                if let problem = alliance.problem {
+                    Text(problem).font(.system(size: 12)).foregroundColor(.theme(.muted))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.theme(.bg))
+        .environment(\.colorScheme, T.isDark ? .dark : .light)
+        .id(pane.revision)
+    }
+
+    private var heading: String {
+        switch role {
+        case .none: return "This Mac is in no alliance"
+        case .prime: return "This Mac is the prime"
+        case .worker: return "This Mac is a worker"
+        }
+    }
+
+    // MARK: Parts
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundColor(.theme(.muted)).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text.uppercased()).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.theme(.muted))
+    }
+
+    private func box<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8, content: content)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.theme(.sidebarBg))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The six digits in two groups, as they are easier to compare.
+    private func spaced(_ code: String) -> String {
+        code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
+    }
+
+    private func digits(_ code: String) -> some View {
+        Text(spaced(code)).font(.system(size: 22, weight: .semibold, design: .monospaced)).foregroundColor(.theme(.fg))
+    }
+
+    private var acceptSwitch: some View {
+        HStack(spacing: 8) {
+            Toggle("", isOn: Binding(get: { alliance.state.accepting }, set: { alliance.setAccepting($0) }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .disabled(!alliance.state.workers.isEmpty)
+            Text("Accept an alliance (port \(String(Alliance.port)))").font(.system(size: 12.5)).foregroundColor(.theme(.fg))
+            if alliance.state.accepting && !alliance.listening {
+                Text("the port could not be opened").font(.system(size: 11.5)).foregroundColor(.theme(.warning))
+            }
+        }
+    }
+
+    private var addWorker: some View {
+        HStack(spacing: 10) {
+            Button("Add a Worker…") { AllianceActions.addWorker() }
+                .disabled(alliance.request != nil || alliance.calling != nil || alliance.state.accepting || alliance.state.prime != nil)
+            if let address = alliance.calling {
+                ProgressView().controlSize(.small)
+                Text("Calling \(address)…").font(.system(size: 12)).foregroundColor(.theme(.muted))
+            }
+        }
+    }
+
+    // MARK: No role yet
+
+    @ViewBuilder private var neither: some View {
+        note("An alliance lets Utopia on one machine work through Utopia on another. The prime is the machine you work at: "
+            + "it shows where each app's port on a worker stands, and can start Claude Code there to bring a port level. "
+            + "A machine is a prime or a worker, one at a time.")
+        box {
+            label("To make this Mac the prime")
+            note("On the other machine, open Utopia and switch on “Accept an alliance” in its Alliance pane. Then add it here.")
+            addWorker
+        }
+        if let request = alliance.request, !request.incoming { asking(request) }
+        box {
+            label("To make this Mac a worker")
+            note("While the switch is on, a prime on your network can ask to form an alliance. Nothing is agreed until you allow it here.")
+            acceptSwitch
+        }
+    }
+
+    // MARK: The prime
+
+    @ViewBuilder private var prime: some View {
+        box {
+            label("Workers")
+            ForEach(alliance.state.workers, id: \.id) { worker in
+                workerRow(worker)
+            }
+            addWorker
+        }
+        if let request = alliance.request, !request.incoming { asking(request) }
+    }
+
+    private func workerRow(_ worker: WorkerRecord) -> some View {
+        let isConnected = alliance.connected.contains(worker.id)
+        return HStack(spacing: 8) {
+            Circle().fill(Color.theme(isConnected ? .added : .muted)).frame(width: 8, height: 8)
+            Text(worker.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg)).lineLimit(1)
+            Text(isConnected ? "connected" : "not reachable").font(.system(size: 11.5))
+                .foregroundColor(.theme(isConnected ? .muted : .warning))
+            Text("\(worker.system), Utopia \(worker.version)").font(.system(size: 11.5)).foregroundColor(.theme(.muted)).lineLimit(1)
+            Spacer(minLength: 8)
+            TextField("name or address", text: Binding(
+                get: { pane.addresses[worker.id] ?? worker.address },
+                set: { pane.addresses[worker.id] = $0 }))
+                .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 170)
+                .onSubmit {
+                    if let typed = pane.addresses[worker.id] { alliance.setAddress(typed, ofWorker: worker.id) }
+                    pane.addresses[worker.id] = nil
+                }
+            Button("Remove") { AllianceActions.remove(worker) }.controlSize(.small)
+        }
+    }
+
+    /// The prime's request, waiting for the worker's owner.
+    private func asking(_ request: Alliance.Request) -> some View {
+        box {
+            label("Forming an alliance")
+            HStack(spacing: 14) {
+                digits(request.code)
+                Text("Click Allow on \(request.name) if it shows the same number.")
+                    .font(.system(size: 12.5)).foregroundColor(.theme(.fg)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Cancel") { alliance.answer(allow: false) }
+            }
+        }
+    }
+
+    // MARK: A worker
+
+    @ViewBuilder private var worker: some View {
+        box {
+            acceptSwitch
+            if let prime = alliance.state.prime {
+                HStack(spacing: 8) {
+                    let isConnected = alliance.connected.contains(Alliance.primeID)
+                    Circle().fill(Color.theme(isConnected ? .added : .muted)).frame(width: 8, height: 8)
+                    Text("Prime: \(prime.name), \(isConnected ? "connected" : "not connected")")
+                        .font(.system(size: 12.5)).foregroundColor(.theme(.fg))
+                    Spacer(minLength: 8)
+                    Button("Leave the Alliance") { AllianceActions.leave() }.controlSize(.small)
+                }
+            } else if alliance.request == nil {
+                note("Waiting for a prime to ask. On the prime, choose “Add a Worker…” and name this Mac.")
+            }
+        }
+        if let request = alliance.request, request.incoming {
+            box {
+                label("A request")
+                HStack(spacing: 14) {
+                    digits(request.code)
+                    Text("\(request.name) wants to form an alliance. Allow it only if it shows the same number.")
+                        .font(.system(size: 12.5)).foregroundColor(.theme(.fg)).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Refuse") { alliance.answer(allow: false) }
+                    Button("Allow") { alliance.answer(allow: true) }
+                }
+            }
+        }
+    }
+}
+
+/// What the Alliance pane and menu do that asks the owner something first.
+enum AllianceActions {
+    static func addWorker() {
+        let detail = "Type the name or address of the other machine. On that machine, open Utopia and switch on "
+            + "“Accept an alliance” in its Alliance pane first. Both machines then show the same six digits."
+        guard let address = Dialog.prompt("Add a Worker", detail: detail, placeholder: "its name or address", button: "Call")
+        else { return }
+        Alliance.shared.addWorker(address: address)
+    }
+
+    static func remove(_ worker: WorkerRecord) {
+        let detail = "This Mac forgets \(worker.name) and its counterparts. To end the alliance on \(worker.name) as well, "
+            + "choose Leave the Alliance there."
+        guard Dialog.confirm("Remove \(worker.name)?", detail, button: "Remove", destructive: true) else { return }
+        Alliance.shared.removeWorker(worker.id)
+    }
+
+    static func leave() {
+        let detail = "This Mac forgets its prime and its counterparts. What is running for the prime is left running "
+            + "until you stop it."
+        guard Dialog.confirm("Leave the alliance?", detail, button: "Leave", destructive: true) else { return }
+        Alliance.shared.leave()
+    }
+}
+
+final class AlliancePane: Pane {
+    private let model = AlliancePaneModel()
+    private lazy var host = NSHostingView(rootView: AllianceView(alliance: .shared, pane: model))
+
+    override var view: NSView { host }
+}

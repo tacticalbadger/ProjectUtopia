@@ -493,8 +493,10 @@ extension MainWindowController {
         case "refuse": alliance.answer(allow: false)
         case "leave": alliance.leave()
         case "dump":
+            var dump = alliance.dump()
+            if let showing = paneShowing { dump["showing"] = showing }
             let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
-            if let data = try? JSONSerialization.data(withJSONObject: alliance.dump(), options: options) {
+            if let data = try? JSONSerialization.data(withJSONObject: dump, options: options) {
                 try? data.write(to: URL(fileURLWithPath: argument), options: .atomic)
             }
         default: NSLog("%@", "Utopia: unknown alliance step \(step)")

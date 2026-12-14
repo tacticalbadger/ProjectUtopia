@@ -10,6 +10,9 @@
 #   scripts/test-alliance.sh                 build build/Utopia.app, then check it
 #   scripts/test-alliance.sh --no-build      check the build that is there
 #   scripts/test-alliance.sh forming again   run only the phases named
+#
+# With UTOPIA_ALLIANCE_KEEP set to a folder, the pictures it takes of the
+# panes are copied there, to be looked at.
 set -u
 
 cd "$(dirname "$0")/.."
@@ -94,12 +97,25 @@ home() {
     fi
 }
 
-# start <name> <steps>: runs a copy in the background on that folder.
+# start <name> <steps> [folder]: runs a copy in the background with that
+# folder for its settings. A folder named third is opened as a workspace.
 start() {
     home "$1"
-    UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
+    if [ -n "${3:-}" ]; then
+        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_RUN="$2" "$APP" "$3" >>"$WORK/$1.log" 2>&1 &
+    else
+        UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
+    fi
     LAST=$!
     PIDS="$PIDS $LAST"
+}
+
+# repository <folder> <owner/name>: a git repository whose origin is on GitHub.
+repository() {
+    mkdir -p "$1"
+    git -C "$1" init -q
+    git -C "$1" remote add origin "https://github.com/$2.git"
+    echo "$2" > "$1/README.md"
 }
 
 # finish <pid> <seconds>: waits for a copy to quit by itself, and ends it if it has not.
@@ -128,11 +144,13 @@ forming() {
     echo "Forming an alliance"
     home worker 40
     home prime 520
+    repository "$WORK/port" example/port
+    repository "$WORK/lead" example/lead
     D="$WORK/forming"
     mkdir -p "$D"
-    start worker "alliance:accept on;wait:6;alliance:dump $D/W1;alliance:allow;wait:4;alliance:dump $D/W2;wait:14;alliance:dump $D/W3;quit"
+    start worker "alliance:accept on;wait:6;alliance:dump $D/W1;pane:alliance;alliance:dump $D/WP;capture:$D/W.png;alliance:allow;wait:4;alliance:dump $D/W2;wait:14;alliance:dump $D/W3;quit" "$WORK/port"
     worker=$LAST
-    start prime "wait:3;alliance:add 127.0.0.1;wait:2;alliance:dump $D/P1;wait:6;alliance:dump $D/P2;quit"
+    start prime "wait:3;alliance:add 127.0.0.1;wait:2;alliance:dump $D/P1;pane:alliance;alliance:dump $D/PP;capture:$D/P.png;wait:8;alliance:dump $D/P2;quit" "$WORK/lead"
     prime=$LAST
     finish "$prime" 40
     finish "$worker" 50
@@ -145,6 +163,12 @@ forming() {
     check "no code stays on show once allied" absent "$D/W2" code
     check "the worker notices that the prime has quit" is "$D/W3" prime.connected false
     check "the worker goes on listening" is "$D/W3" listening true
+    check "the worker shows its Alliance pane, with the code still on show" test "$(value "$D/WP" showing)$(value "$D/WP" code)" = "alliance$(value "$D/W1" code)"
+    check "the prime shows its Alliance pane, with the code still on show" test "$(value "$D/PP" showing)$(value "$D/PP" code)" = "alliance$(value "$D/W1" code)"
+    check "a picture was taken of each" test -s "$D/W.png" -a -s "$D/P.png"
+    if [ -n "${UTOPIA_ALLIANCE_KEEP:-}" ]; then
+        mkdir -p "$UTOPIA_ALLIANCE_KEEP" && cp "$D"/*.png "$UTOPIA_ALLIANCE_KEEP"/ 2>/dev/null
+    fi
     check "each copy's key is kept in a file only its owner can read" test "$(stat -f %Lp "$WORK/worker/alliance-key.json")$(stat -f %Lp "$WORK/prime/alliance-key.json")" = 600600
 }
 
@@ -203,12 +227,28 @@ switch_off() {
     check "a copy that only switched it on and off has no prime" absent "$WORK/switch/state.json" alliance.prime.key
 }
 
+fresh() {
+    echo "A copy that was never in an alliance"
+    D="$WORK/fresh"
+    mkdir -p "$D"
+    start fresh "pane:alliance;wait:2;alliance:dump $D/F;quit"
+    copy=$LAST
+    sleep 3
+    check "its port is closed" sh -c "! nc -z 127.0.0.1 $PORT"
+    finish "$copy" 30
+    check "it shows the Alliance pane though it has no workspace" is "$D/F" showing alliance
+    check "showing the Alliance pane gives it no role" is "$D/F" role none
+    check "it is not listening" is "$D/F" listening false
+    check "it has made no key" test ! -e "$WORK/fresh/alliance-key.json"
+}
+
 # "forming" leaves what the phases after it need, so it always runs first.
 forming
 wanted again && again
 wanted stranger && stranger
 wanted unreachable && unreachable
 wanted switch_off && switch_off
+wanted fresh && fresh
 
 echo
 if [ "$FAILED" -gt 0 ]; then
