@@ -7,6 +7,7 @@ import UtopiaAlliance
 final class AlliancePaneModel: ObservableObject {
     @Published var addresses: [String: String] = [:]
     @Published var revision = 0
+    @Published var showsInstruction = false
     /// The workspace the pane is in, which a counterpart can be added for.
     weak var workspace: WorkspaceController?
     private var observer: NSObjectProtocol?
@@ -161,6 +162,21 @@ struct AllianceView: View {
                 .disabled(alliance.connected.isEmpty)
             }
         }
+        box {
+            Button(pane.showsInstruction ? "Instruction for a Run" : "Instruction for a Run…") { pane.showsInstruction.toggle() }
+                .buttonStyle(.plain).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg))
+            if pane.showsInstruction {
+                note("What Claude Code on a worker is told when a run starts, the same for every workspace. "
+                    + "{lead} becomes the lead's repository and {version} the version it has published. "
+                    + "A run should end at a draft: Utopia publishes nothing, and neither should a run.")
+                TextEditor(text: Binding(get: { alliance.state.instruction }, set: { leading.setInstruction($0) }))
+                    .font(.system(size: 12)).frame(minHeight: 110, maxHeight: 180)
+                    .scrollContentBackground(.hidden).padding(6)
+                    .background(Color.theme(.inputBg)).clipShape(RoundedRectangle(cornerRadius: 6))
+                Button("Use the Default") { leading.setInstruction(RunRules.defaultInstruction) }
+                    .controlSize(.small).disabled(alliance.state.instruction == RunRules.defaultInstruction)
+            }
+        }
         note("To make this Mac a worker instead, remove its workers first. A machine is a prime or a worker, one at a time.")
     }
 
@@ -180,12 +196,26 @@ struct AllianceView: View {
                 Button("Remove") { leading.clearCounterpart(workspace: counterpart.workspace) }.controlSize(.small).fixedSize()
             }
             if let standing {
-                Text(leading.text(of: standing, for: counterpart)).font(.system(size: 11.5))
-                    .foregroundColor(.theme(AllianceView.isAsking(standing) ? .warning : .muted))
+                HStack(spacing: 10) {
+                    Text(leading.text(of: standing, for: counterpart)).font(.system(size: 11.5))
+                        .foregroundColor(.theme(AllianceView.isAsking(standing) ? .warning : .muted))
+                    if let offer = AllianceView.offer(standing, byItself: counterpart.byItself) {
+                        Button(offer) { leading.startRun(workspace: counterpart.workspace) }.controlSize(.small)
+                    }
+                }
                 if case .unknown(let why) = standing { note(why) }
             } else {
                 Text("Reading the releases on GitHub…").font(.system(size: 11.5)).foregroundColor(.theme(.muted))
             }
+        }
+    }
+
+    /// What the owner can start by hand from a standing, if anything.
+    private static func offer(_ standing: Standing, byItself: Bool) -> String? {
+        switch standing {
+        case .behind: return byItself ? nil : "Start a Port Now"
+        case .needsYou, .stopped: return "Run Again"
+        case .level, .working, .draftWaiting, .unknown: return nil
         }
     }
 

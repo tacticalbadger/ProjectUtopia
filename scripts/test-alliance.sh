@@ -105,6 +105,17 @@ holds() {
     value "$1" "$2" | grep -qF -- "$3"
 }
 
+# until_holds <file> <key path> <text> [seconds]: waits for the value to contain the text
+until_holds() {
+    tries=$(( ${4:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        holds "$1" "$2" "$3" && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
 # occurrences <file> <key path> <text>: how often the value contains the text.
 # (Not "times": that name is a builtin of the shell, which wins.)
 occurrences() {
@@ -158,6 +169,48 @@ releases() {
     echo "[$list]" > "$file.new" && mv "$file.new" "$file"
 }
 
+# tell <name> <step>: has a copy that obeys (`alliance:obey`) do one more step.
+tell() {
+    echo "$2" >> "$WORK/$1.do"
+}
+
+# obeying <name> <dump> [folder]: starts a copy that keeps its dump up to date
+# and does what `tell` says.
+obeying() {
+    : > "$WORK/$1.do"
+    rm -f "$2"
+    start "$1" "alliance:live $2;alliance:obey $WORK/$1.do" "${3:-}"
+}
+
+# noticed <file> <text>: how many of the prime's notices hold the text
+noticed() {
+    plutil -extract notices json -o - "$1" 2>/dev/null | tr '[' '\n' | tr ',' '\n' | grep -cF -- "$2"
+}
+
+# term <file> <folder> <key>: a value of the worker's terminal in that folder
+term() {
+    n=$(count "$1" terminals)
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        if is "$1" "terminals.$i.path" "$2"; then
+            value "$1" "terminals.$i.$3"
+            return
+        fi
+        i=$((i + 1))
+    done
+}
+
+# until_term <file> <folder> <key> <wanted> [seconds]
+until_term() {
+    tries=$(( ${5:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        [ "$(term "$1" "$2" "$3")" = "$4" ] && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
 # stop <pid>: ends a copy that was left running on purpose.
 stop() {
     kill "$1" 2>/dev/null
@@ -190,10 +243,10 @@ start() {
     home "$1"
     if [ -n "${3:-}" ]; then
         UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_ALLIANCE_RELEASES="$WORK/releases" \
-            UTOPIA_RUN="$2" "$APP" "$3" >>"$WORK/$1.log" 2>&1 &
+            UTOPIA_ALLIANCE_QUIET="${QUIET:-0}" UTOPIA_RUN="$2" "$APP" "$3" >>"$WORK/$1.log" 2>&1 &
     else
         UTOPIA_SUPPORT_DIR="$WORK/$1" UTOPIA_ALLIANCE_PORT=$PORT UTOPIA_ALLIANCE_RELEASES="$WORK/releases" \
-            UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
+            UTOPIA_ALLIANCE_QUIET="${QUIET:-0}" UTOPIA_RUN="$2" "$APP" >>"$WORK/$1.log" 2>&1 &
     fi
     LAST=$!
     PIDS="$PIDS $LAST"
@@ -417,6 +470,139 @@ standing() {
     check "nothing was started on the worker meanwhile" test "$(count "$D/W" terminals)" = 0
 }
 
+# Runs: started by themselves and by hand, one at a time on a worker, each
+# ending at a draft or stopping.
+runs() {
+    echo "Runs"
+    D="$WORK/runs"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    P="$D/P"
+    W="$D/W"
+    repository "$WORK/port2" example/port2 2>/dev/null
+    repository "$WORK/lead2" example/lead2 2>/dev/null
+    releases example/lead v0.6.1 v0.6.0
+    releases example/port v0.6.0
+    releases example/lead2 v1.1.0 v1.0.0
+    releases example/port2 v1.0.0
+    obeying worker "$W"
+    worker=$LAST
+    sleep 2
+    obeying prime "$P"
+    prime=$LAST
+    if ! until_is "$P" workers.0.connected true 20; then
+        check "the two copies connect" false
+        stop "$prime"
+        stop "$worker"
+        return
+    fi
+    tell prime "alliance:counterpart $PORTDIR"
+    check "a port that is behind" until_is "$P" counterparts.0.standing behind 15
+    sleep 2
+    check "is left alone while its switch is off" test "$(count "$W" terminals)" = 0
+
+    tell prime "alliance:byitself on"
+    tell prime "alliance:check"
+    check "with the switch on, a run starts by itself" until_is "$P" counterparts.0.standing working 15
+    check "it is told what to do, with the lead and the version filled in" until_holds "$W" terminals.0.text "ARGS: example/lead has published version 0.6.1. Bring this app level"
+    check "it is a run" is "$W" terminals.0.isRun true
+    check "the prime keeps a record of it" test "$(count "$P" runs)$(value "$P" runs.0.version)" = 10.6.1
+    check "and says that it started" test "$(noticed "$P" "a port to 0.6.1 has started on")" = 1
+    tell prime "alliance:check"
+    sleep 3
+    check "looking again starts nothing more" test "$(count "$W" terminals)$(count "$P" runs)" = 11
+
+    tell prime "alliance:end"
+    until_is "$W" terminals.0.running false 10
+    tell prime "alliance:check"
+    check "a run that ends without a draft has stopped" until_is "$P" counterparts.0.standing stopped 10
+    check "and the owner is told so" test "$(noticed "$P" "stopped without a draft")" = 1
+    tell prime "alliance:check"
+    sleep 3
+    check "nothing starts again by itself" test "$(count "$W" terminals)$(value "$W" terminals.0.running)" = 1false
+    tell prime "alliance:start"
+    check "Run Again starts it" until_is "$P" counterparts.0.standing working 15
+    check "still one record for that version" test "$(count "$P" runs)" = 1
+
+    tell prime "alliance:end"
+    until_is "$W" terminals.0.running false 10
+    tell prime "alliance:byitself off"
+    releases example/lead v0.6.2 v0.6.1 v0.6.0
+    tell prime "alliance:check"
+    check "the lead moves on, and the port is behind again" until_is "$P" counterparts.0.standingText "Mac 0.6.0, Mac 0.6.2: behind" 10
+    sleep 3
+    check "with the switch off nothing starts" is "$W" terminals.0.running false
+    tell prime "alliance:start"
+    check "Start a Port Now starts it" until_is "$P" counterparts.0.standing working 15
+    check "for the new version" until_holds "$W" terminals.0.text "version 0.6.2."
+
+    tell prime "alliance:end"
+    until_is "$W" terminals.0.running false 10
+    releases example/lead v0.6.3 v0.6.2 v0.6.1 v0.6.0
+    tell prime "alliance:byitself on"
+    tell prime "alliance:open"
+    until_is "$W" terminals.0.isRun false 10
+    tell prime "alliance:check"
+    check "behind once more" until_is "$P" counterparts.0.standingText "Mac 0.6.0, Mac 0.6.3: behind" 10
+    sleep 3
+    check "a session the owner started keeps a run from starting" test "$(count "$W" terminals)$(value "$W" terminals.0.isRun)$(value "$W" terminals.0.running)" = 1falsetrue
+    tell prime "alliance:end"
+    until_is "$W" terminals.0.running false 10
+    tell prime "alliance:check"
+    check "when it has ended, the run starts" until_is "$P" counterparts.0.standing working 15
+    check "for the version the lead has now" until_holds "$W" terminals.0.text "version 0.6.3."
+
+    releases example/port v0.6.3 v0.6.0
+    tell prime "alliance:check"
+    check "level when the port is published" until_is "$P" counterparts.0.standing level 10
+    check "runs for older versions are forgotten" test "$(count "$P" runs)$(value "$P" runs.0.version)" = 10.6.3
+    releases example/lead v0.6.4 v0.6.3
+    tell prime "alliance:check"
+    check "the lead moves on while the last run's program still runs" until_is "$P" counterparts.0.standing working 20
+    check "that program is ended and a new run started" test "$(count "$W" terminals)" = 1
+    check "for the new version" until_holds "$W" terminals.0.text "version 0.6.4."
+
+    tell worker "open:$WORK/port2"
+    tell prime "open:$WORK/lead2"
+    sleep 5
+    tell prime "alliance:counterpart $WORK/port2"
+    until_is "$P" counterparts.1.standing behind 15
+    tell prime "alliance:byitself on"
+    tell prime "alliance:check"
+    sleep 4
+    check "a second port on the same worker waits while the first is being worked on" test "$(value "$P" counterparts.1.standing)$(count "$W" terminals)" = behind1
+    releases example/port draft:v0.6.4 v0.6.3
+    tell prime "alliance:check"
+    check "a draft with the lead's version is waiting" until_is "$P" counterparts.0.standing draftWaiting 10
+    check "and the owner is told" test "$(noticed "$P" "0.6.4 for Mac is a draft on GitHub")" = 1
+    tell prime "alliance:check"
+    check "then the second port's run starts" until_is "$P" counterparts.1.standing working 15
+    check "in its own counterpart" until_holds "$W" terminals.1.text "ARGS: example/lead2 has published version 1.1.0."
+    tell prime quit
+    tell worker quit
+    finish "$prime" 15
+    finish "$worker" 15
+
+    # A run that falls silent. This worker reads every terminal as quiet for half an hour.
+    releases example/lead2 v1.2.0 v1.1.0 v1.0.0
+    QUIET=1800 obeying worker "$W"
+    worker=$LAST
+    sleep 2
+    obeying prime "$P"
+    prime=$LAST
+    check "a run for a new version starts" until_term "$W" "$WORK/port2" running true 30
+    tell prime "alliance:check"
+    check "silent for half an hour, it needs the owner" until_is "$P" counterparts.1.standing needsYou 15
+    tell prime "alliance:check"
+    sleep 3
+    check "who is told once" test "$(noticed "$P" "has been quiet for 30 minutes")" = 1
+    check "the first port's draft is still waiting" is "$P" counterparts.0.standing draftWaiting
+    tell prime quit
+    tell worker quit
+    finish "$prime" 15
+    finish "$worker" 15
+}
+
 fresh() {
     echo "A copy that was never in an alliance"
     D="$WORK/fresh"
@@ -442,6 +628,7 @@ wanted fresh && fresh
 wanted hosting && hosting
 wanted counterparts && counterparts
 wanted standing && standing
+wanted runs && runs
 
 echo
 if [ "$FAILED" -gt 0 ]; then

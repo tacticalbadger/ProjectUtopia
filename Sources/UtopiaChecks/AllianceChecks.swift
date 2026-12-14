@@ -131,6 +131,12 @@ func allianceChecks() {
         try expectEqual(Standing.unknown("why").text(portSystem: "Linux", leadSystem: "Mac"), "Linux: unknown")
     }
 
+    check("the newest published version of a list of releases") {
+        try expectEqual(Release.newest([r("v0.6.0"), r("v0.6.2"), draft("v0.7.0", assets: 1), pre("v0.8.0"), r("nightly")])?.text, "0.6.2")
+        try expect(Release.newest([draft("v0.7.0", assets: 1)]) == nil)
+        try expect(Release.newest([]) == nil)
+    }
+
     check("each standing has a name for checks to read") {
         let all: [Standing] = [.level("1"), .behind(port: nil, lead: "1"), .working, .needsYou, .draftWaiting("1"), .stopped, .unknown("why")]
         try expectEqual(all.map(\.name), ["level", "behind", "working", "needsYou", "draftWaiting", "stopped", "unknown"])

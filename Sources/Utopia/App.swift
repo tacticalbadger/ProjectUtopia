@@ -287,6 +287,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.add("End Claude on the Worker") {
                 if let ws = c.current { AlliancePrime.shared.end(workspace: ws.path) }
             }
+            m.add("Start a Port Now") {
+                if let ws = c.current { AlliancePrime.shared.startRun(workspace: ws.path) }
+            }
         }
 
         top("Window") { m in

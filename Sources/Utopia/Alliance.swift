@@ -500,6 +500,7 @@ final class Alliance: ObservableObject {
 /// What `alliance:ask` was answered, in the order it asked.
 private var scriptReplies: [[String: Any]] = []
 private var liveDump: Timer?
+private var obeyed: Timer?
 
 extension MainWindowController {
     private func writeAllianceDump(to file: String) {
@@ -584,6 +585,26 @@ extension MainWindowController {
         case "end":
             if let ws = current { AlliancePrime.shared.end(workspace: ws.path) }
         case "check": AlliancePrime.shared.checkNow()
+        case "start":
+            if let ws = current { AlliancePrime.shared.startRun(workspace: ws.path) }
+        case "obey":
+            // Does the steps that are added to a file, a line each, as they
+            // are added, so a check can decide what comes next as it goes.
+            var done = 0
+            obeyed?.invalidate()
+            obeyed = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self, let text = try? String(contentsOfFile: argument, encoding: .utf8) else { return }
+                // A line counts once it is complete.
+                let lines = text.components(separatedBy: "\n").dropLast()
+                for line in lines.dropFirst(done) {
+                    done += 1
+                    if line.hasPrefix("alliance:") {
+                        self.allianceStep(String(line.dropFirst("alliance:".count)))
+                    } else if !line.isEmpty {
+                        self.runScript(line)
+                    }
+                }
+            }
         default: NSLog("%@", "Utopia: unknown alliance step \(step)")
         }
     }

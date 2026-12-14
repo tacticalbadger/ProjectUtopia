@@ -74,6 +74,11 @@ public struct Release: Decodable, Equatable {
     var published: Version? {
         draft || prerelease ? nil : Version(tag: tagName)
     }
+
+    /// The newest published version in a list of releases, by number.
+    public static func newest(_ releases: [Release]) -> Version? {
+        releases.compactMap(\.published).max()
+    }
 }
 
 /// A run, as its worker last described it.
@@ -107,10 +112,10 @@ public enum Standing: Equatable {
 
     /// `run` is the run for the lead's newest version, if one was started.
     public static func of(lead: [Release], port: [Release], run: RunView?) -> Standing {
-        guard let leads = lead.compactMap(\.published).max() else {
+        guard let leads = Release.newest(lead) else {
             return .unknown("The lead has no published release.")
         }
-        let ports = port.compactMap(\.published).max()
+        let ports = Release.newest(port)
         if let ports, ports >= leads { return .level(ports.text) }
         if port.contains(where: { $0.draft && $0.assetCount > 0 && Version(tag: $0.tagName) == leads }) {
             return .draftWaiting(leads.text)

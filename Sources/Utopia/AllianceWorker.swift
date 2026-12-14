@@ -37,8 +37,11 @@ final class HostedTerminal: LocalProcessDelegate {
     /// How long it has printed nothing, by the clock that does not jump when
     /// the time is set.
     var quietSeconds: Double {
-        running ? max(0, ProcessInfo.processInfo.systemUptime - lastOutput) : 0
+        running ? max(0, ProcessInfo.processInfo.systemUptime - lastOutput) + HostedTerminal.addedQuiet : 0
     }
+
+    /// UTOPIA_ALLIANCE_QUIET adds seconds, so a check need not wait half an hour.
+    private static let addedQuiet = ProcessInfo.processInfo.environment["UTOPIA_ALLIANCE_QUIET"].flatMap { Double($0) } ?? 0
 
     var described: RemoteTerminal {
         RemoteTerminal(terminal: id, path: path, running: running, isRun: isRun, quietSeconds: quietSeconds)

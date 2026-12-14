@@ -45,6 +45,16 @@ final class AlliancePrime: ObservableObject {
     private var checking = false
     private var checkAgain = false
     private var checkTimer: Timer?
+    private var soon: Timer?
+    /// What each worker last said it is running, since launch.
+    private var seen: [String: [RemoteTerminal]] = [:]
+    /// The workspaces whose run is being started this moment.
+    private var starting: Set<String> = []
+    /// What the owner was told, newest last.
+    private(set) var notices: [String] = []
+    /// Shows a workspace's pane "Claude on <worker>" if the workspace is
+    /// open in this window, without taking the keyboard. Set by the window.
+    var paneOpener: ((String) -> RemoteClaudePane?)?
 
     private init() {}
 
@@ -52,9 +62,13 @@ final class AlliancePrime: ObservableObject {
         let alliance = Alliance.shared
         alliance.whenNotified { [weak self] link, method, params in
             guard link != Alliance.primeID, let self, let params = params as? [String: Any],
-                  let terminal = params["terminal"] as? String,
-                  // Only the worker whose terminal it is may speak for it.
-                  let route = self.routes[terminal], route.worker == link else { return }
+                  let terminal = params["terminal"] as? String else { return }
+            if method == AllianceMethod.terminalEnded, self.seen[link]?.contains(where: { $0.terminal == terminal }) == true {
+                // A run may just have ended: its port is looked at again.
+                self.checkNow()
+            }
+            // Only the worker whose terminal it is may speak for it.
+            guard let route = self.routes[terminal], route.worker == link else { return }
             switch method {
             case AllianceMethod.terminalData:
                 guard let pane = route.pane, pane.showing == .attached(terminal),
@@ -79,7 +93,15 @@ final class AlliancePrime: ObservableObject {
         }
         alliance.addToDump { [weak self] in
             guard let self else { return [:] }
-            return ["counterparts": Alliance.shared.state.counterparts.map(self.described)]
+            return [
+                "counterparts": Alliance.shared.state.counterparts.map(self.described),
+                "runs": Alliance.shared.state.runs.map { run -> [String: Any] in
+                    var out: [String: Any] = ["workspace": run.workspace, "version": run.version]
+                    if let terminal = run.terminal { out["terminal"] = terminal }
+                    return out
+                },
+                "notices": self.notices,
+            ]
         }
         // `gh` is found on the PATH a terminal would have, which is known a
         // moment after launch.
@@ -115,6 +137,8 @@ final class AlliancePrime: ObservableObject {
             return
         }
         checking = true
+        soon?.invalidate()
+        soon = nil
         Core.background { [weak self] in
             // A repository that several counterparts share is read once.
             var lists: [String: Result<[Release], UpdateError>] = [:]
@@ -136,11 +160,14 @@ final class AlliancePrime: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readings = read
-                self.checking = false
-                self.settle()
-                if self.checkAgain {
-                    self.checkAgain = false
-                    self.checkNow()
+                self.askWorkers {
+                    self.checking = false
+                    self.settle()
+                    self.decide()
+                    if self.checkAgain {
+                        self.checkAgain = false
+                        self.checkNow()
+                    }
                 }
             }
         }
@@ -153,10 +180,231 @@ final class AlliancePrime: ObservableObject {
             // What was read about a counterpart that has since changed does not count.
             guard let reading = readings[counterpart.workspace], reading.counterpart.path == counterpart.path,
                   reading.counterpart.worker == counterpart.worker else { continue }
-            next[counterpart.workspace] = standing(from: reading, run: nil)
+            let run = leadVersion(reading).flatMap { self.run(of: counterpart, version: $0.text) }
+            next[counterpart.workspace] = standing(from: reading, run: run)
         }
+        let before = standings
         if next != standings { standings = next }
+        for counterpart in Alliance.shared.state.counterparts {
+            // The first look after launch tells the owner nothing new.
+            guard let now = next[counterpart.workspace], let was = before[counterpart.workspace], was.name != now.name else { continue }
+            became(now, counterpart)
+        }
+        // A run that is being worked on is looked at every minute.
+        if soon == nil, next.values.contains(.working) {
+            soon = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+                self?.soon = nil
+                self?.checkNow()
+            }
+        }
         NotificationCenter.default.post(name: .allianceChanged, object: nil)
+    }
+
+    private func leadVersion(_ reading: Reading) -> Version? {
+        (try? reading.lead?.get()).flatMap(Release.newest)
+    }
+
+    /// The run that was started for a workspace and a version of its lead,
+    /// as its worker last described it. Nil if none was started, or if the
+    /// worker has not been heard from since launch.
+    private func run(of counterpart: CounterpartRecord, version: String) -> RunView? {
+        let runs = Alliance.shared.state.runs
+        guard let record = runs.first(where: { $0.workspace == counterpart.workspace && $0.version == version }) else { return nil }
+        if starting.contains(counterpart.workspace) { return RunView(running: true, quietSeconds: 0) }
+        guard let listed = seen[counterpart.worker] else { return nil }
+        // A run whose terminal the worker no longer lists has ended.
+        guard let terminal = listed.first(where: { $0.terminal == record.terminal }) else {
+            return RunView(running: false, quietSeconds: 0)
+        }
+        return RunView(running: terminal.running, quietSeconds: terminal.quietSeconds)
+    }
+
+    /// A workspace's standing has changed to this.
+    private func became(_ standing: Standing, _ counterpart: CounterpartRecord) {
+        let name = counterpart.workspace.lastPathComponent
+        let record = worker(counterpart.worker)
+        let on = record?.name ?? "the worker"
+        switch standing {
+        case .working:
+            let version = readings[counterpart.workspace].flatMap(leadVersion)?.text ?? "the new version"
+            post("\(name): a port to \(version) has started on \(on).")
+        case .needsYou:
+            post("\(name): the port on \(on) has been quiet for 30 minutes.")
+        case .draftWaiting(let version):
+            let system = record.map { AlliancePrime.spoken($0.system) } ?? "the worker"
+            post("\(name) \(version) for \(system) is a draft on GitHub, waiting for you to publish it.")
+        case .stopped:
+            post("\(name): the port on \(on) stopped without a draft.")
+        case .level:
+            // Its runs for versions the lead has left behind are done with.
+            guard let newest = readings[counterpart.workspace].flatMap(leadVersion) else { return }
+            Alliance.shared.update { state in
+                state.runs.removeAll { run in
+                    run.workspace == counterpart.workspace && (Version(tag: run.version).map { $0 < newest } ?? true)
+                }
+            }
+        case .behind, .unknown:
+            break
+        }
+    }
+
+    private func post(_ words: String) {
+        notices.append(words)
+        if notices.count > 50 { notices.removeFirst(notices.count - 50) }
+        AllianceNotices.post(title: "Alliance", body: words)
+    }
+
+    // MARK: Runs
+
+    /// Asks every connected worker what it is running.
+    private func askWorkers(_ done: @escaping () -> Void) {
+        let connected = Alliance.shared.state.workers.map(\.id).filter { Alliance.shared.peer($0) != nil }
+        guard !connected.isEmpty else {
+            done()
+            return
+        }
+        var waiting = connected.count
+        for id in connected {
+            terminals(of: id) { [weak self] listed in
+                if let listed { self?.seen[id] = listed }
+                waiting -= 1
+                if waiting == 0 { done() }
+            }
+        }
+    }
+
+    /// After a look at every port: starts the runs that should start by
+    /// themselves, one for a worker at the most.
+    private func decide() {
+        let state = Alliance.shared.state
+        for record in state.workers {
+            guard Alliance.shared.peer(record.id) != nil, let listed = seen[record.id] else { continue }
+            let theirs = state.counterparts.filter { $0.worker == record.id }
+            let busy = theirs.contains { isBeingWorkedOn($0.workspace) }
+            for counterpart in theirs {
+                guard let standing = standings[counterpart.workspace], let reading = readings[counterpart.workspace],
+                      let version = leadVersion(reading)?.text, let lead = reading.leadRepository else { continue }
+                let question = RunRules.Question(
+                    standing: standing, byItself: counterpart.byItself, workerConnected: true, workerBusy: busy,
+                    paneOpen: listed.contains { $0.path == counterpart.path && $0.running && !$0.isRun },
+                    alreadyRan: state.runs.contains { $0.workspace == counterpart.workspace && $0.version == version })
+                if RunRules.shouldStart(question) {
+                    beginRun(counterpart, version: version, lead: lead)
+                    break
+                }
+            }
+        }
+    }
+
+    /// A run for this workspace is working, needs the owner, or is starting.
+    private func isBeingWorkedOn(_ workspace: String) -> Bool {
+        if starting.contains(workspace) { return true }
+        switch standings[workspace] {
+        case .working, .needsYou: return true
+        default: return false
+        }
+    }
+
+    /// Starts a run by hand: "Start a Port Now" and "Run Again".
+    func startRun(workspace: String) {
+        guard let counterpart = counterpart(of: workspace), let record = worker(counterpart.worker),
+              !starting.contains(workspace) else { return }
+        let name = workspace.lastPathComponent
+        guard let reading = readings[workspace], let lead = reading.leadRepository, let version = leadVersion(reading)?.text else {
+            post("\(name): no run was started, because its releases on GitHub could not be read.")
+            return
+        }
+        switch standings[workspace] {
+        case .behind, .needsYou, .stopped: break
+        default:
+            post("\(name): no run was started, because the port is not behind.")
+            return
+        }
+        guard Alliance.shared.peer(record.id) != nil else {
+            post("\(name): no run was started, because \(record.name) is not reachable.")
+            return
+        }
+        // One run at a time on a worker.
+        let others = Alliance.shared.state.counterparts.filter { $0.worker == record.id && $0.workspace != workspace }
+        guard !others.contains(where: { isBeingWorkedOn($0.workspace) }) else {
+            post("\(name): no run was started, because \(record.name) is busy with another port.")
+            return
+        }
+        beginRun(counterpart, version: version, lead: lead)
+    }
+
+    /// The run is recorded first, so that whatever happens next it is not
+    /// started a second time by itself.
+    private func beginRun(_ counterpart: CounterpartRecord, version: String, lead: String) {
+        let workspace = counterpart.workspace
+        Alliance.shared.update { state in
+            state.runs.removeAll { $0.workspace == workspace && $0.version == version }
+            state.runs.append(RunRecord(workspace: workspace, version: version, terminal: nil, startedAt: Date().timeIntervalSince1970))
+        }
+        starting.insert(workspace)
+        let written = Alliance.shared.state.instruction
+        let template = written.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? RunRules.defaultInstruction : written
+        let instruction = RunRules.instruction(template, lead: lead, version: version)
+        launch(counterpart, instruction: instruction, attempt: 0) { [weak self] result in
+            guard let self else { return }
+            self.starting.remove(workspace)
+            switch result {
+            case .success(let terminal):
+                Alliance.shared.update { state in
+                    if let index = state.runs.firstIndex(where: { $0.workspace == workspace && $0.version == version }) {
+                        state.runs[index].terminal = terminal
+                    }
+                }
+                // Known to be running before the worker is next asked.
+                var listed = (self.seen[counterpart.worker] ?? []).filter { $0.path != counterpart.path }
+                listed.append(RemoteTerminal(terminal: terminal, path: counterpart.path, running: true, isRun: true, quietSeconds: 0))
+                self.seen[counterpart.worker] = listed
+            case .failure(let failure):
+                let on = self.worker(counterpart.worker)?.name ?? "the worker"
+                self.post("\(workspace.lastPathComponent): the port could not be started on \(on). \(failure.message)")
+            }
+            self.settle()
+        }
+    }
+
+    /// Starts Claude Code with the instruction in the counterpart, once
+    /// nothing else of a run's is going there. A run left from an earlier
+    /// version is ended first; a session the owner started is left alone.
+    private func launch(_ counterpart: CounterpartRecord, instruction: String, attempt: Int,
+                        completion: @escaping (Result<String, RPCFailure>) -> Void) {
+        terminals(of: counterpart.worker) { [weak self] listed in
+            guard let self else { return }
+            guard let listed else {
+                completion(.failure(RPCFailure(code: -1, message: "The worker did not answer.")))
+                return
+            }
+            self.seen[counterpart.worker] = listed
+            if let old = listed.first(where: { $0.path == counterpart.path && $0.running }) {
+                guard old.isRun else {
+                    completion(.failure(RPCFailure(code: -1, message: "A session you started there is still going.")))
+                    return
+                }
+                guard attempt < 12 else {
+                    completion(.failure(RPCFailure(code: -1, message: "The earlier run there did not end.")))
+                    return
+                }
+                if attempt == 0 {
+                    Alliance.shared.peer(counterpart.worker)?.notify(AllianceMethod.terminalEnd, ["terminal": old.terminal])
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.launch(counterpart, instruction: instruction, attempt: attempt + 1, completion: completion)
+                }
+                return
+            }
+            let pane = self.paneOpener?(counterpart.workspace) ?? self.panes[counterpart.workspace]?.pane
+            self.open(workspace: counterpart.workspace, instruction: instruction, in: pane, completion: completion)
+        }
+    }
+
+    /// What a run is told. Nothing at all means the default.
+    func setInstruction(_ text: String) {
+        Alliance.shared.update { $0.instruction = text }
+        objectWillChange.send()
     }
 
     private func standing(from reading: Reading, run: RunView?) -> Standing {
@@ -333,13 +581,23 @@ final class AlliancePrime: ObservableObject {
             completion(nil)
             return
         }
-        peer.request(AllianceMethod.terminalList) { result in
+        // A worker that does not answer must not hold everything up.
+        var answered = false
+        let asked = peer.request(AllianceMethod.terminalList) { result in
+            guard !answered else { return }
+            answered = true
             guard case .success(let value) = result else {
                 completion(nil)
                 return
             }
             let listed = (value as? [String: Any])?["terminals"] as? [Any] ?? []
             completion(listed.compactMap { try? RemoteTerminal(json: $0) })
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            guard !answered else { return }
+            answered = true
+            peer.forget(asked)
+            completion(nil)
         }
     }
 

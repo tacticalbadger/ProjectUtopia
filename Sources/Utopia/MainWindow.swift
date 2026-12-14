@@ -111,6 +111,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 }
             }
         }
+        // A run that starts by itself shows its pane in the workspace it is
+        // for, if that workspace is open here.
+        AlliancePrime.shared.paneOpener = { [weak self] path in
+            guard let ws = self?.loaded.values.first(where: { $0.path == path }) else { return nil }
+            ws.show(.tool(.remoteClaude), focus: false)
+            return ws.pane(for: .tool(.remoteClaude)) as? RemoteClaudePane
+        }
         scanProjects()
         themeChanged()
         layout()

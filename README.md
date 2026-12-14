@@ -36,6 +36,9 @@ What makes it different from the editors it borrows from:
   command; press the keys you want for it.
 - **It keeps itself up to date.** Utopia finds new versions among this
   repository's releases, and installs one when you quit.
+- **Alliance: one machine works through another.** Utopia on the machine you
+  work at shows where each app's port on another machine stands, and runs
+  Claude Code there to bring it level.
 
 ## Building
 
@@ -48,11 +51,15 @@ You need the Xcode Command Line Tools and Rust (`rustup`).
 
 The top of `scripts/build.sh` says how to give it your notary credentials.
 
-There are three sets of tests:
+There are four sets of tests:
 
     cargo test --manifest-path core/Cargo.toml   # the Rust core
-    swift run UtopiaChecks                       # the checks made on a downloaded update
+    swift run UtopiaChecks                       # the checks on a downloaded update, and an alliance's rules
     scripts/test-update-install.sh               # the script that puts an update in place
+    scripts/test-alliance.sh                     # Alliance, with copies of the app on this Mac
+
+The last one builds the app, opens Utopia windows on screen while it runs,
+and takes a few minutes.
 
 `UtopiaChecks` is a plain program, not a Swift test target: the Command Line
 Tools alone do not build Swift's test targets reliably.
@@ -61,13 +68,14 @@ Tools alone do not build Swift's test targets reliably.
 
 | Path | What it is |
 | --- | --- |
-| `core/` | The Rust core: file listing, the file index and fuzzy matching, search, git (by running your own `git`), the commit-graph layout, syntax highlighting, themes, unpacking extensions, and running helper programs (language servers, debug adapters, the extension host) and carrying their messages. |
+| `core/` | The Rust core: file listing, the file index and fuzzy matching, search, git (by running your own `git`), the commit-graph layout, syntax highlighting, themes, unpacking extensions, running helper programs (language servers, debug adapters, the extension host) and carrying their messages, and the connection between two allied copies (`alliance.rs`). |
 | `Sources/CUtopiaCore/` | The C header through which Swift calls the core. |
-| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. |
+| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. `Alliance` is this copy's part in an alliance, `AllianceWorker` and `AlliancePrime` the two roles. |
 | `Sources/UtopiaUpdate/` | The checks made on a downloaded update: its checksum, its code signature, and where the app sits. `Sources/UtopiaChecks/` tests them. |
+| `Sources/UtopiaAlliance/` | The rules of an alliance that need no window: where a port stands, when a run starts, what a worker allows, what is saved. `Sources/UtopiaChecks/` tests them too. |
 | `Resources/exthost/` | The extension host: a Node program that gives extensions the `vscode` API. `types.js` is the API's value types; `host.js` is everything else. |
 | `Resources/update/` | `install.sh`, which swaps a new version into place once the app has quit. |
-| `scripts/` | The build script, the icon generator and the installer's test. |
+| `scripts/` | The build script, the icon generator, the installer's test and Alliance's. |
 
 Settings and the workspace list are kept in
 `~/Library/Application Support/Utopia/state.json`. Settings for language
@@ -155,6 +163,78 @@ holding the notarized app as `Utopia-X.Y.Z-mac.zip`:
 `UTOPIA_UPDATE_REPO=owner/name` at build time points a build at another
 repository's releases.
 
+## Alliance
+
+You keep an app on more than one system, each version native to its own:
+one for the Mac, one for Windows on a PC. The port falls behind when nobody
+goes to the other machine and asks for it. An alliance lets
+Utopia on the machine you work at do the asking.
+
+The machine you work at is the **prime**. A machine that accepts it is a
+**worker**; it runs Utopia too. Every copy of Utopia can be either, one at a
+time. The folder on a worker that matches a workspace on the prime is that
+workspace's **counterpart**. Everything is in the Alliance pane and the
+Alliance menu.
+
+**Forming one.** On the worker, switch on **Accept an alliance**: that opens
+port 8867 to your network, and nothing is agreed yet. On the prime, choose
+**Add a Worker…** and type the worker's name or address. Both screens show
+the same six digits; click **Allow** on the worker if they match. This
+happens once. After that the prime connects by itself whenever both copies
+are open, the connection is encrypted, and each end proves it is the copy
+the other agreed to. A worker has one prime and answers nobody else. Each
+copy's key stays on its own machine, in the keychain.
+
+**Counterparts.** In a workspace on the prime, choose **Add a Counterpart
+for…** in the Alliance pane and pick one of the folders the worker has open
+in Utopia. The worker lists its counterparts in its own pane, and starts
+nothing for the prime anywhere else.
+
+**Where a port stands.** Utopia reads the releases of the workspace's
+repository and of the counterpart's on GitHub, with your own `gh` sign-in,
+at launch, every 15 minutes and when you choose **Check Ports Now**. The
+status bar of a workspace with a counterpart says one of:
+
+| Status | Means |
+| --- | --- |
+| level | The port's newest published release has the lead's version |
+| behind | The lead has a newer published release |
+| working | A run is going on the worker |
+| needs you | The run has printed nothing for 30 minutes and there is no draft |
+| draft waiting | The port has a draft release with the lead's version, holding its files |
+| stopped | The run's program ended and there is no draft |
+| unknown | GitHub could not be read; the Alliance pane says why |
+
+**Claude on the worker.** The pane **Claude on <worker>** is Claude Code
+running in the counterpart's folder on the worker, shown and typed into on
+the prime like any terminal. The program is the worker's: it keeps going when
+the prime sleeps or quits, and the pane picks it up again. Showing the pane
+starts nothing; it offers a button. Closing it asks whether to end the
+program on the worker too.
+
+**A run.** When a workspace is behind, its **By itself** switch is on, and
+the worker is connected and has no run going, the prime starts Claude Code in
+the counterpart with an opening instruction: by default, to bring the app
+level with the lead's new version, test it, build the release and leave it on
+GitHub as a draft. **Instruction for a Run…** in the Alliance pane changes
+that text. A run ends at a draft. Utopia publishes nothing, and you publish
+the draft yourself; the status then reads level. There is one run by itself
+for a workspace and a version: after "needs you" or "stopped" nothing starts
+again until you choose **Run Again**. A new counterpart's switch is off;
+**Start a Port Now** starts one run by hand.
+
+**What the worker decides.** A run uses the Claude command in the worker's
+own Settings, as the person signed in there, with that account's sign-in and
+keys. Utopia adds nothing to the command but the instruction, so what Claude
+Code may do without asking is whatever you have set on the worker. Where it
+stops to ask, it waits, and the prime comes to say "needs you". The worker's
+pane shows what is running for the prime, with a Stop button, and Utopia on
+the worker asks before it quits while something is.
+
+For a port's repository to be brought level this way, its own notes should
+say how a parity update is made there, and that a run started by the alliance
+is your standing request to commit and push it and to stop at a draft.
+
 ## Keyboard
 
 Every shortcut can be changed in the Keyboard Shortcuts pane (`⌥⌘,`).
@@ -197,6 +277,15 @@ out after launch — for example
 `UTOPIA_SUPPORT_DIR` points the run at its own settings folder so that it
 leaves yours alone. The steps are listed in `runScript` in
 `Sources/Utopia/MainWindow.swift`.
+
+Alliance has steps of its own, `alliance:accept on`, `alliance:add <address>`,
+`alliance:allow`, `alliance:dump <file>` and the rest, listed in `allianceStep`
+in `Sources/Utopia/Alliance.swift`; `scripts/test-alliance.sh` shows them in
+use. Three more variables exist for such runs: `UTOPIA_ALLIANCE_PORT` is the
+port in place of 8867, `UTOPIA_ALLIANCE_RELEASES` names a folder of files to
+read in place of GitHub's releases (`owner__name.json`), and
+`UTOPIA_ALLIANCE_QUIET` adds seconds to how long a worker says its terminals
+have been quiet.
 
 To try the updater, build an "older" copy with
 `UTOPIA_VERSION=0.0.1 scripts/build.sh --release`, and run it with the steps
