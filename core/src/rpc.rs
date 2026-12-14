@@ -33,7 +33,7 @@ pub fn set_sink(new: Option<Sink>) {
     *sink().write().unwrap() = new;
 }
 
-fn emit(event: Value) {
+pub(crate) fn emit(event: Value) {
     if let Some(f) = sink().read().unwrap().as_ref() {
         f(event);
     }
@@ -59,9 +59,42 @@ fn sessions() -> &'static Mutex<HashMap<u64, Arc<Session>>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A session whose connection another part of the core owns: an alliance
+/// link, once the two copies are allied.
+struct Adopted {
+    send: Box<dyn Fn(&Value) -> Result<(), String> + Send + Sync>,
+    close: Box<dyn Fn() + Send + Sync>,
+}
+
+fn adopted() -> &'static Mutex<HashMap<u64, Arc<Adopted>>> {
+    static STORE: OnceLock<Mutex<HashMap<u64, Arc<Adopted>>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Makes `id` a session that `send` and `stop` serve through these two.
+pub(crate) fn adopt(
+    id: u64,
+    send: Box<dyn Fn(&Value) -> Result<(), String> + Send + Sync>,
+    close: Box<dyn Fn() + Send + Sync>,
+) {
+    adopted().lock().unwrap().insert(id, Arc::new(Adopted { send, close }));
+}
+
+/// Passes on a message that arrived for an adopted session.
+pub(crate) fn deliver(id: u64, message: Value) {
+    emit(json!({"kind": "message", "session": id, "message": message}));
+}
+
+/// An adopted session is over.
+pub(crate) fn ended(id: u64) {
+    let gone = adopted().lock().unwrap().remove(&id);
+    drop(gone);
+    emit(json!({"kind": "exit", "session": id, "code": null}));
 }
 
 fn framing(a: &Value) -> Framing {
@@ -253,7 +286,12 @@ pub fn connect(a: &Value) -> CallResult {
 pub fn send(a: &Value) -> CallResult {
     let id = arg_u64(a, "session", 0);
     let message = a.get("message").ok_or("missing argument 'message'")?;
-    let session = sessions().lock().unwrap().get(&id).cloned().ok_or("that session has ended")?;
+    let session = sessions().lock().unwrap().get(&id).cloned();
+    let Some(session) = session else {
+        let other = adopted().lock().unwrap().get(&id).cloned().ok_or("that session has ended")?;
+        (other.send)(message)?;
+        return Ok(json!(true));
+    };
     session
         .outbox
         .send(frame(message, session.framing))
@@ -272,6 +310,10 @@ pub fn stop(a: &Value) -> CallResult {
         if let Some(socket) = &session.socket {
             let _ = socket.shutdown(Shutdown::Both);
         }
+    }
+    let other = adopted().lock().unwrap().remove(&id);
+    if let Some(other) = other {
+        (other.close)();
     }
     Ok(json!(true))
 }
@@ -321,7 +363,7 @@ pub fn login_env(_a: &Value) -> CallResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::mpsc::Receiver;
@@ -346,7 +388,7 @@ mod tests {
     }
 
     /// Tests share one sink, so each test listens only for its own session.
-    fn listen() -> Receiver<Value> {
+    pub(crate) fn listen() -> Receiver<Value> {
         static SENDERS: OnceLock<Mutex<Vec<Sender<Value>>>> = OnceLock::new();
         let senders = SENDERS.get_or_init(|| {
             set_sink(Some(Box::new(|event| {

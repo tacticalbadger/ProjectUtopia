@@ -2,6 +2,7 @@
 //! `utopia_call` takes a method name and JSON arguments and returns JSON;
 //! `utopia_highlight` returns colour spans for a whole document.
 
+pub mod alliance;
 pub mod ffi;
 pub mod fsops;
 pub mod fuzzy;
