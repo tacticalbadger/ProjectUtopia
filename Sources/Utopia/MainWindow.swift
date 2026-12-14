@@ -862,6 +862,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             if current?.id != id { switchTo(id) }
             if !ws.confirmUnsaved() { return false }
         }
+        // What a worker runs for its prime ends with Utopia. A scripted run says yes.
+        if AllianceWorker.shared.isBusy, ProcessInfo.processInfo.environment["UTOPIA_RUN"] == nil {
+            let detail = "Claude Code is running here for the prime of this Mac's alliance. It ends when Utopia quits."
+            if !Dialog.confirm("A program is running for the prime. Quit anyway?", detail, button: "Quit Anyway", destructive: true) {
+                return false
+            }
+        }
         return true
     }
 
@@ -872,6 +879,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             if let i = records.firstIndex(where: { $0.id == id }) { remember(ws, at: i) }
             _ = ws.shutdown(force: true)
         }
+        AllianceWorker.shared.endAll()
         state.saveNow()
     }
 

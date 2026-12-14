@@ -23,6 +23,7 @@ final class AlliancePaneModel: ObservableObject {
 struct AllianceView: View {
     @ObservedObject var alliance: Alliance
     @ObservedObject var pane: AlliancePaneModel
+    @ObservedObject var hosting = AllianceWorker.shared
 
     private var role: AllianceState.Role { alliance.state.role }
 
@@ -194,6 +195,18 @@ struct AllianceView: View {
                 }
             } else if alliance.request == nil {
                 note("Waiting for a prime to ask. On the prime, choose “Add a Worker…” and name this Mac.")
+            }
+            if !alliance.state.hosted.isEmpty {
+                note("Counterparts here: " + alliance.state.hosted.map(hosting.name(of:)).joined(separator: ", "))
+            }
+            ForEach(hosting.terminals.filter(\.running), id: \.id) { terminal in
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Running for the prime: Claude in \(hosting.name(of: terminal.path))")
+                        .font(.system(size: 12.5)).foregroundColor(.theme(.fg))
+                    Spacer(minLength: 8)
+                    Button("Stop") { hosting.stop(terminal.id) }.controlSize(.small)
+                }
             }
         }
         if let request = alliance.request, request.incoming {

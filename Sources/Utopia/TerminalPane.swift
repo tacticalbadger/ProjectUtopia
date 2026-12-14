@@ -86,13 +86,19 @@ class TerminalPane: Pane {
         willStart()
         started = true
         startedAt = Date()
-        var environment = Terminal.getEnvironmentVariables(termName: "xterm-256color")
-        environment.append("SHELL=\(shell)")
-        environment.append("TERM_PROGRAM=Utopia")
-        for (key, value) in extraEnvironment { environment.append("\(key)=\(value)") }
+        let environment = TerminalPane.environment(shell: shell, extra: extraEnvironment)
         let (executable, args) = launch
         terminal.startProcess(executable: executable, args: args, environment: environment,
                               execName: nil, currentDirectory: directory ?? workspace.path)
+    }
+
+    /// What a program started in a terminal is given as its environment.
+    static func environment(shell: String, extra: [String: String] = [:]) -> [String] {
+        var environment = Terminal.getEnvironmentVariables(termName: "xterm-256color")
+        environment.append("SHELL=\(shell)")
+        environment.append("TERM_PROGRAM=Utopia")
+        for (key, value) in extra { environment.append("\(key)=\(value)") }
+        return environment
     }
 
     /// Starts the program again in a fresh terminal.

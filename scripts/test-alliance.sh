@@ -11,8 +11,9 @@
 #   scripts/test-alliance.sh --no-build      check the build that is there
 #   scripts/test-alliance.sh forming again   run only the phases named
 #
-# With UTOPIA_ALLIANCE_KEEP set to a folder, the pictures it takes of the
-# panes are copied there, to be looked at.
+# With UTOPIA_ALLIANCE_KEEP set to a folder, everything the run leaves (the
+# dumps, the copies' settings and logs, the pictures of the panes) is copied
+# there at the end, to be looked at.
 set -u
 
 cd "$(dirname "$0")/.."
@@ -34,12 +35,17 @@ fi
 [ -x "$APP" ] || { echo "error: there is no build at $APP" >&2; exit 2; }
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/utopia-alliance-test.XXXXXX")
+# Utopia knows a folder by its real path, so the checks name it that way too.
+WORK=$(cd "$WORK" && pwd -P)
 FAILED=0
 COUNT=0
 PIDS=""
 
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
+    if [ -n "${UTOPIA_ALLIANCE_KEEP:-}" ]; then
+        mkdir -p "$UTOPIA_ALLIANCE_KEEP" && cp -R "$WORK"/. "$UTOPIA_ALLIANCE_KEEP"/ 2>/dev/null
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -88,14 +94,65 @@ same_code() {
     six_digits "$1" code && is "$2" code "$(value "$1" code)"
 }
 
-# A copy's own folder, with a small window so the copies do not cover the screen.
+# count <file> <key path>: how many entries a list in a dump has
+count() {
+    n=$(plutil -extract "$2" raw "$1" 2>/dev/null) || n=0
+    echo "$n"
+}
+
+# holds <file> <key path> <text>: the value contains the text
+holds() {
+    value "$1" "$2" | grep -qF -- "$3"
+}
+
+# occurrences <file> <key path> <text>: how often the value contains the text.
+# (Not "times": that name is a builtin of the shell, which wins.)
+occurrences() {
+    value "$1" "$2" | grep -oF -- "$3" | wc -l | tr -d ' '
+}
+
+# until_is <file> <key path> <wanted> [seconds]: waits for a copy that keeps
+# its dump up to date (`alliance:live`) to get there.
+until_is() {
+    tries=$(( ${4:-10} * 4 ))
+    while [ "$tries" -gt 0 ]; do
+        is "$1" "$2" "$3" && return 0
+        sleep 0.25
+        tries=$((tries - 1))
+    done
+    return 1
+}
+
+# line_after <file> <key path> <text>: the line after the one with the text
+line_after() {
+    value "$1" "$2" | tr -d '\r' | grep -A1 -F -- "$3" | tail -1
+}
+
+# stop <pid>: ends a copy that was left running on purpose.
+stop() {
+    kill "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+}
+
+# A copy's own folder, with a small window so the copies do not cover the
+# screen, and with a stand-in for Claude Code as its Claude command.
 home() {
     # home <name> [left edge]
     mkdir -p "$WORK/$1"
     if [ ! -f "$WORK/$1/state.json" ]; then
-        printf '{"windowFrame": "{{%s, 60}, {900, 620}}"}\n' "${2:-40}" > "$WORK/$1/state.json"
+        printf '{"windowFrame": "{{%s, 60}, {900, 620}}", "settings": {"claudeCommand": "%s"}}\n' \
+            "${2:-40}" "$WORK/bin/stand-in" > "$WORK/$1/state.json"
     fi
 }
+
+# The stand-in says what it was started with, then repeats what it is sent.
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/stand-in" <<'EOF2'
+#!/bin/sh
+echo "ARGS: $*"
+exec cat
+EOF2
+chmod +x "$WORK/bin/stand-in"
 
 # start <name> <steps> [folder]: runs a copy in the background with that
 # folder for its settings. A folder named third is opened as a workspace.
@@ -166,9 +223,6 @@ forming() {
     check "the worker shows its Alliance pane, with the code still on show" test "$(value "$D/WP" showing)$(value "$D/WP" code)" = "alliance$(value "$D/W1" code)"
     check "the prime shows its Alliance pane, with the code still on show" test "$(value "$D/PP" showing)$(value "$D/PP" code)" = "alliance$(value "$D/W1" code)"
     check "a picture was taken of each" test -s "$D/W.png" -a -s "$D/P.png"
-    if [ -n "${UTOPIA_ALLIANCE_KEEP:-}" ]; then
-        mkdir -p "$UTOPIA_ALLIANCE_KEEP" && cp "$D"/*.png "$UTOPIA_ALLIANCE_KEEP"/ 2>/dev/null
-    fi
     check "each copy's key is kept in a file only its owner can read" test "$(stat -f %Lp "$WORK/worker/alliance-key.json")$(stat -f %Lp "$WORK/prime/alliance-key.json")" = 600600
 }
 
@@ -227,6 +281,44 @@ switch_off() {
     check "a copy that only switched it on and off has no prime" absent "$WORK/switch/state.json" alliance.prime.key
 }
 
+# The prime asks its worker for everything a prime may ask.
+hosting() {
+    echo "What a worker does for its prime"
+    D="$WORK/hosting"
+    mkdir -p "$D"
+    PORTDIR="$WORK/port"
+    start worker "alliance:live $D/W;wait:120;quit"
+    worker=$LAST
+    sleep 2
+    start prime "wait:3;alliance:ask workspaces {};wait:1;alliance:ask repository {\"path\":\"$PORTDIR\"};wait:1;alliance:ask terminal/start {\"path\":\"$PORTDIR\",\"cols\":80,\"rows\":24};wait:1;alliance:ask counterpart/set {\"path\":\"$PORTDIR\"};wait:1;alliance:ask terminal/start {\"path\":\"$PORTDIR\",\"instruction\":\"it's \$HOME\\nnow\",\"cols\":80,\"rows\":24};wait:3;alliance:ask terminal/start {\"path\":\"$PORTDIR\",\"cols\":80,\"rows\":24};wait:1;alliance:ask terminal/start {\"path\":\"/nowhere\",\"cols\":80,\"rows\":24};wait:1;alliance:ask counterpart/set {\"path\":\"/nowhere\"};wait:1;alliance:ask shell {\"command\":\"id\"};wait:1;alliance:dump $D/P1;quit"
+    prime=$LAST
+    finish "$prime" 60
+    check "the worker lists its workspace" is "$D/P1" replies.0.result.workspaces.0.path "$PORTDIR"
+    check "and names its repository" is "$D/P1" replies.1.result.repository example/port
+    check "Claude Code is not started in a folder that is not a counterpart" test -n "$(value "$D/P1" replies.2.error)"
+    check "a workspace is made a counterpart" test "$(value "$D/P1" replies.3.error)$(value "$D/W" hosted.0)" = "$PORTDIR"
+    TERMINAL=$(value "$D/P1" replies.4.result.terminal)
+    check "Claude Code is started in a counterpart" test -n "$TERMINAL"
+    check "not twice in the same counterpart" test -n "$(value "$D/P1" replies.5.error)"
+    check "not in a folder the worker does not list" test -n "$(value "$D/P1" replies.6.error)"
+    check "a folder the worker does not list is not made a counterpart" test -n "$(value "$D/P1" replies.7.error)"
+    check "a request that is not on the list is not answered" holds "$D/P1" replies.8.error "not something"
+    check "the worker runs one program for its prime" test "$(count "$D/W" terminals)" = 1
+    check "the instruction reached it unchanged, quote and dollar" holds "$D/W" terminals.0.text "ARGS: it's \$HOME"
+    check "and its second line too" test "$(line_after "$D/W" terminals.0.text "ARGS: it's")" = now
+    check "started with an instruction, it is a run" is "$D/W" terminals.0.isRun true
+    check "it goes on when the prime has quit" until_is "$D/W" prime.connected false
+    check "and is still running" is "$D/W" terminals.0.running true
+
+    start prime "wait:3;alliance:ask terminal/list {};wait:1;alliance:dump $D/P2;alliance:ask terminal/end {\"terminal\":\"$TERMINAL\"};wait:2;alliance:dump $D/P3;quit"
+    prime=$LAST
+    finish "$prime" 40
+    check "a prime that comes back finds it" test "$(count "$D/P2" replies.0.result.terminals)$(value "$D/P2" replies.0.result.terminals.0.running)" = 1true
+    check "nothing was started a second time" test "$(occurrences "$D/W" terminals.0.text ARGS:)" = 1
+    check "the prime can end it" until_is "$D/W" terminals.0.running false
+    stop "$worker"
+}
+
 fresh() {
     echo "A copy that was never in an alliance"
     D="$WORK/fresh"
@@ -249,6 +341,7 @@ wanted stranger && stranger
 wanted unreachable && unreachable
 wanted switch_off && switch_off
 wanted fresh && fresh
+wanted hosting && hosting
 
 echo
 if [ "$FAILED" -gt 0 ]; then

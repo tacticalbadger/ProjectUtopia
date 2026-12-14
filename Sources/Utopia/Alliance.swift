@@ -71,6 +71,8 @@ final class Alliance: ObservableObject {
     private var links: [String: (link: Int, peer: RPCPeer)] = [:]
     /// When each link last answered a ping, by the clock that stops in sleep.
     private var heard: [String: TimeInterval] = [:]
+    private var notifiedHandlers: [(String, String, Any?) -> Void] = []
+    private var dumpParts: [() -> [String: Any]] = []
     private var alliedHandlers: [(String, RPCPeer) -> Void] = []
     private var lostHandlers: [(String) -> Void] = []
     private var timer: Timer?
@@ -412,6 +414,9 @@ final class Alliance: ObservableObject {
                 reply(.failure(RPCFailure(code: -32601, message: "\(method) is not something this copy answers")))
             }
         }
+        peer.onNotification = { [weak self] method, params in
+            self?.notifiedHandlers.forEach { $0(id, method, params) }
+        }
         connected.insert(id)
         alliedHandlers.forEach { $0(id, peer) }
     }
@@ -440,6 +445,17 @@ final class Alliance: ObservableObject {
     /// Adds something to do whenever a link becomes allied.
     func whenAllied(_ handler: @escaping (String, RPCPeer) -> Void) {
         alliedHandlers.append(handler)
+    }
+
+    /// Adds something to do with what the other side of a link says without
+    /// asking: the link's name, the method and its parameters.
+    func whenNotified(_ handler: @escaping (String, String, Any?) -> Void) {
+        notifiedHandlers.append(handler)
+    }
+
+    /// Adds a part to `dump`, for a role to say where it stands.
+    func addToDump(_ part: @escaping () -> [String: Any]) {
+        dumpParts.append(part)
     }
 
     /// Adds something to do whenever an allied link is lost.
@@ -474,13 +490,48 @@ final class Alliance: ObservableObject {
         if let prime = state.prime {
             out["prime"] = ["name": prime.name, "connected": connected.contains(Alliance.primeID)]
         }
+        for part in dumpParts { out.merge(part()) { _, new in new } }
         return out
     }
 }
 
 // MARK: - Steps for a scripted run
 
+/// What `alliance:ask` was answered, in the order it asked.
+private var scriptReplies: [[String: Any]] = []
+private var liveDump: Timer?
+
 extension MainWindowController {
+    private func writeAllianceDump(to file: String) {
+        var dump = Alliance.shared.dump()
+        if let showing = paneShowing { dump["showing"] = showing }
+        if !scriptReplies.isEmpty { dump["replies"] = scriptReplies }
+        let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
+        if let data = try? JSONSerialization.data(withJSONObject: dump, options: options) {
+            try? data.write(to: URL(fileURLWithPath: file), options: .atomic)
+        }
+    }
+
+    /// `ask <method> <parameters as JSON>`: one request to the first worker.
+    private func allianceAsk(_ text: String) {
+        let method = text.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+        let json = text.dropFirst(method.count).trimmingCharacters(in: .whitespaces)
+        let params = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) ?? [String: Any]()
+        let place = scriptReplies.count
+        scriptReplies.append(["error": "no answer yet"])
+        guard let worker = Alliance.shared.state.workers.first, let peer = Alliance.shared.peer(worker.id) else {
+            scriptReplies[place] = ["error": "the worker is not connected"]
+            return
+        }
+        peer.request(method, params) { result in
+            switch result {
+            case .success(let value): scriptReplies[place] = ["result": value ?? [String: Any]()]
+            case .failure(let failure): scriptReplies[place] = ["error": failure.message]
+            }
+            NSLog("%@", "Utopia: alliance \(method) answered \(scriptReplies[place])")
+        }
+    }
+
     /// `alliance:<what> [<argument>]` in UTOPIA_RUN.
     func allianceStep(_ step: String) {
         let what = step.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
@@ -492,13 +543,14 @@ extension MainWindowController {
         case "allow": alliance.answer(allow: true)
         case "refuse": alliance.answer(allow: false)
         case "leave": alliance.leave()
-        case "dump":
-            var dump = alliance.dump()
-            if let showing = paneShowing { dump["showing"] = showing }
-            let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys]
-            if let data = try? JSONSerialization.data(withJSONObject: dump, options: options) {
-                try? data.write(to: URL(fileURLWithPath: argument), options: .atomic)
+        case "dump": writeAllianceDump(to: argument)
+        case "live":
+            // Keeps the file up to date, for a check that reads it as it goes.
+            liveDump?.invalidate()
+            liveDump = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                self?.writeAllianceDump(to: argument)
             }
+        case "ask": allianceAsk(argument)
         default: NSLog("%@", "Utopia: unknown alliance step \(step)")
         }
     }
