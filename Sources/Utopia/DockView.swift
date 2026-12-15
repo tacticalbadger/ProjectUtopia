@@ -124,11 +124,15 @@ protocol DockHost: AnyObject {
     func paneView(for ref: PaneRef) -> NSView
     func paneTitle(for ref: PaneRef) -> String
     func paneIsDirty(_ ref: PaneRef) -> Bool
+    /// A picture of the pane's own for its tab, in place of the symbol for its kind.
+    func paneIcon(_ ref: PaneRef) -> NSImage?
     func paneDidShow(_ ref: PaneRef)
     func focusPane(_ ref: PaneRef)
     func requestClose(_ refs: [PaneRef])
     func dockChanged()
     func addTabMenuItems(for ref: PaneRef, to menu: NSMenu)
+    /// Adds what extensions offer to open, to a menu that was opened in a group.
+    func addExtensionItems(to menu: NSMenu, dock: DockView, group: DockNode)
     /// A pane drag is starting: every dock of the workspace shows where it could land.
     func beginPaneDrag()
     /// The drag ended at a point on screen; `dropped` says whether a dock took the pane.
@@ -264,6 +268,15 @@ final class DockView: FlippedView {
         } else {
             rebuild()
         }
+        if focus { host?.focusPane(ref) }
+        host?.dockChanged()
+    }
+
+    /// Opens a pane in a new group to the right of another.
+    func openBeside(_ ref: PaneRef, _ group: DockNode, focus: Bool) {
+        model.split(groupID: group.id, edge: .right, with: ref)
+        if focus { activeGroupID = model.group(containing: ref)?.id }
+        rebuild()
         if focus { host?.focusPane(ref) }
         host?.dockChanged()
     }
@@ -513,6 +526,23 @@ final class DockGroupView: FlippedView {
         tabBar.needsDisplay = true
     }
 
+    /// The menu for a right click where the pane has no menu of its own.
+    override func menu(for event: NSEvent) -> NSMenu? { makeMenu() }
+
+    func makeMenu() -> NSMenu {
+        dock.activeGroupID = node.id
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.add("Split Right", symbol: "rectangle.split.2x1") { [dock] in dock.splitActive(.right) }.isEnabled = node.tabs.count > 1
+        menu.add("Split Down", symbol: "rectangle.split.1x2") { [dock] in dock.splitActive(.bottom) }.isEnabled = node.tabs.count > 1
+        addExtensionItems(to: menu)
+        return menu
+    }
+
+    func addExtensionItems(to menu: NSMenu) {
+        dock.host?.addExtensionItems(to: menu, dock: dock, group: node)
+    }
+
     /// Shows the group's active pane, moving its view here from wherever it was.
     func showActive() {
         let ref = node.activeTab
@@ -652,17 +682,13 @@ final class DockTabBar: FlippedView {
     }
 
     private func showGroupMenu(event: NSEvent? = nil) {
-        guard let node, let dock else { return }
-        dock.activeGroupID = node.id
-        let menu = NSMenu()
-        menu.add("Split Right", symbol: "rectangle.split.2x1") { dock.splitActive(.right) }.isEnabled = node.tabs.count > 1
-        menu.add("Split Down", symbol: "rectangle.split.1x2") { dock.splitActive(.bottom) }.isEnabled = node.tabs.count > 1
+        guard let groupView, let node, let dock else { return }
+        let menu = groupView.makeMenu()
         menu.addSeparator()
         menu.add("Close All Tabs in Group") { [weak self] in self?.close(node.tabs) }.isEnabled = !node.tabs.isEmpty
         if node.tabs.isEmpty {
             menu.add("Close Empty Group") { dock.closeGroup(node) }
         }
-        menu.autoenablesItems = false
         if let event {
             NSMenu.popUpContextMenu(menu, with: event, for: self)
         } else {
@@ -683,6 +709,7 @@ final class DockTabBar: FlippedView {
         menu.add("Split Down") { dock.splitActive(.bottom) }.isEnabled = node.tabs.count > 1
         menu.add("Move to New Window") { dock.host?.moveToNewWindow(ref) }
         dock.host?.addTabMenuItems(for: ref, to: menu)
+        groupView?.addExtensionItems(to: menu)
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 }
@@ -757,8 +784,9 @@ final class TabButton: NSView, NSDraggingSource {
         let iconOnly = bounds.width < 62
         let showsClose = !iconOnly && (hovering || isActive || isDirty)
         var x: CGFloat = 10
-        if let icon = symbolImage(ref.symbol, size: 12) {
-            let tinted = icon.tinted(ref.kind == .claude ? theme[.accent] : color)
+        let own = bar?.groupView?.dock.host?.paneIcon(ref)
+        if let icon = own ?? symbolImage(ref.symbol, size: 12) {
+            let tinted = own ?? icon.tinted(ref.kind == .claude ? theme[.accent] : color)
             let size = tinted.size
             if iconOnly { x = ((bounds.width - size.width) / 2).rounded() }
             tinted.drawUpright(in: NSRect(x: x, y: (bounds.height - size.height) / 2, width: size.width, height: size.height))

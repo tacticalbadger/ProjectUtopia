@@ -87,13 +87,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         // A click anywhere in a dock, in this window or a pane window, tells
         // that dock which of its groups the user is working in.
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             if let content = event.window?.contentView, let frame = content.superview {
                 let hit = content.hitTest(frame.convert(event.locationInWindow, from: nil))
                 var view = hit
                 while let current = view {
                     if let dock = current as? DockView {
                         dock.noteClick(in: hit)
+                        self?.current?.extensionHost.views.refresh()
                         break
                     }
                     view = current.superview
@@ -128,9 +129,19 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     // MARK: Layout and chrome
 
+    /// The height of the strip beside the traffic lights. It comes from the
+    /// window's style alone: while the window is being resized its
+    /// `contentLayoutRect` still has the previous size, so measuring the
+    /// title bar from that made the strip as tall as the window had grown.
+    private static let titleHeight: CGFloat = {
+        let content = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let frame = NSWindow.frameRect(forContentRect: content, styleMask: [.titled, .closable, .miniaturizable, .resizable])
+        return max(30, frame.height - content.height)
+    }()
+
     @objc private func layout() {
         let b = root.bounds
-        let titleHeight = max(30, window.frame.height - window.contentLayoutRect.height)
+        let titleHeight = MainWindowController.titleHeight
         let mode = state.settings.workspaceBar
         topBar.frame = NSRect(x: 0, y: 0, width: b.width, height: titleHeight)
         topBar.showsWorkspaces = mode == "top"
@@ -1204,6 +1215,30 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                    let scroll = scroller(in: ws.paneView(for: ref)), let document = scroll.documentView {
                     document.scroll(NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentSize.height)))
                 }
+            case "frame":
+                // "frame:x,y,w,h" moves and sizes the window, from the bottom left of the main screen.
+                let p = arg.split(separator: ",").compactMap { Double($0) }
+                if p.count == 4 { window.setFrame(NSRect(x: p[0], y: p[1], width: p[2], height: p[3]), display: true) }
+            case "minimize": window.miniaturize(nil)
+            case "restore": window.deminiaturize(nil)
+            case "zoom": window.performZoom(nil)
+            case "fullscreen": window.toggleFullScreen(nil)
+            case "chrome":
+                // Where the bars and the dock are, to check that they fit the window.
+                NSLog("%@", "Utopia: chrome[\(arg)] window=\(Int(window.frame.height)) bar=\(Int(topBar.frame.height)) dock=\(Int(dockHolder.frame.minY))+\(Int(dockHolder.frame.height)) status=\(Int(statusBar.frame.minY)) layoutRect=\(Int(window.contentLayoutRect.height))")
+            case "sheet":
+                // Presses a button, by its title, in the question the window is asking.
+                func button(in view: NSView?) -> NSButton? {
+                    guard let view else { return nil }
+                    if let found = view as? NSButton, found.title == arg { return found }
+                    for child in view.subviews { if let found = button(in: child) { return found } }
+                    return nil
+                }
+                let found = button(in: window.attachedSheet?.contentView)
+                NSLog("%@", "Utopia: sheet \(arg): \(found == nil ? "no such button" : "pressed")")
+                found?.performClick(nil)
+            case "extension": extensionStep(arg)
+            case "rightclick": rightClickStep(arg)
             case "alliance": allianceStep(arg)
             case "wait": delay = Double(arg) ?? 1
             case "snapshot": snapshot(to: arg)

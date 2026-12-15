@@ -203,10 +203,17 @@ final class ExtensionHost: CodeProvider {
     unowned let workspace: WorkspaceController
     private var peer: RPCPeer?
     private(set) var isRunning = false
+    /// True once the host has read its extensions and takes requests.
+    private(set) var isReady = false
+    /// Why the host is not running, when it cannot.
+    private(set) var problem: String?
+    /// What the extensions show, and the menu that opens it.
+    private(set) lazy var views = ExtensionViews(workspace: workspace, host: self)
     private var features: [String: [(languages: Set<String>, triggers: Set<String>)]] = [:]
     private var open: [String: Int] = [:]
     private(set) var statusItems: [String: StatusItem] = [:]
-    private(set) var commands: [(id: String, title: String)] = []
+    /// The commands that make sense now, for the command palette.
+    var commands: [(id: String, title: String)] { views.menus.flatMap { $0.commands.map { ($0.id, $0.title) } } }
     private(set) var debugTypes = Set<String>()
     private var terminals: [Int: PaneRef] = [:]
     private var lastActive = ""
@@ -225,6 +232,13 @@ final class ExtensionHost: CodeProvider {
     @discardableResult
     func start() -> String? {
         guard !isRunning else { return nil }
+        problem = launch()
+        // Panes that were waiting for a page say why it is not coming.
+        if problem != nil { views.hostStopped() }
+        return problem
+    }
+
+    private func launch() -> String? {
         let extensions = ExtensionCatalog.runnable()
         guard !extensions.isEmpty else { return "No extensions that run code are installed and enabled." }
         guard let node = ExtensionCatalog.node else {
@@ -233,20 +247,33 @@ final class ExtensionHost: CodeProvider {
             return message
         }
         guard let script = ExtensionCatalog.hostScript else { return "The extension host is missing from this copy of Utopia." }
+        // Versions up to 0.3.3 unpacked an extension's own programs so that they could not be run.
+        for ext in extensions where ext.origin == .utopia { _ = try? Core.call(Int.self, "vsix.repair", ["path": ext.path]) }
         do {
             let transport = try Transport.start(command: node, args: [script], cwd: workspace.path)
             let peer = RPCPeer(transport: transport)
             self.peer = peer
             isRunning = true
             transport.onStderr = { [weak self] text in self?.intelligence.log("Extensions", text) }
-            transport.onExit = { [weak self] code in self?.exited(code) }
-            peer.onNotification = { [weak self] method, params in self?.notified(method, params as? [String: Any] ?? [:]) }
-            peer.onRequest = { [weak self] method, params, reply in self?.requested(method, params as? [String: Any] ?? [:], reply) }
+            // After a restart the host before this one may still be finishing; only the latest is heard.
+            let heeded = { [weak self, weak peer] in self?.isRunning == true && self?.peer === peer }
+            transport.onExit = { [weak self] code in if heeded() { self?.exited(code) } }
+            peer.onNotification = { [weak self] method, params in if heeded() { self?.notified(method, params as? [String: Any] ?? [:]) } }
+            peer.onRequest = { [weak self] method, params, reply in
+                if heeded() {
+                    self?.requested(method, params as? [String: Any] ?? [:], reply)
+                } else {
+                    reply(.failure(RPCFailure(code: -1, message: "The extensions are stopping")))
+                }
+            }
             intelligence.log("Extensions", "Starting \(extensions.count) extension\(extensions.count == 1 ? "" : "s") with \(node)\n")
             let storage = AppState.supportDir.appendingPath("extension-storage")
             let params: [String: Any] = [
                 "folders": [["path": workspace.path, "name": workspace.name]],
                 "configuration": configuration(),
+                "themeKind": themeKind,
+                "webviews": views.waitingIDs,
+                "tabs": views.openTabs,
                 "extensions": extensions.map { ["path": $0.path] },
                 "env": [
                     "globalStorage": storage.appendingPath("global"),
@@ -259,13 +286,15 @@ final class ExtensionHost: CodeProvider {
             peer.request("initialize", params) { [weak self] result in
                 guard let self else { return }
                 if case .failure(let failure) = result {
+                    self.problem = "The extension host did not start: \(failure.message)"
                     self.intelligence.log("Extensions", "The extension host did not start: \(failure.message)\n")
                     self.stop()
                     return
                 }
                 self.intelligence.extensions = self
                 self.intelligence.resyncAll()
-                self.refreshCommands()
+                self.isReady = true
+                self.views.hostReady()
                 if let editor = self.workspace.activeEditor { self.activeEditorChanged(editor) }
             }
             return nil
@@ -278,10 +307,14 @@ final class ExtensionHost: CodeProvider {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        isReady = false
         if intelligence.extensions === self { intelligence.extensions = nil }
         let transport = peer?.transport
-        peer?.request("shutdown") { _ in transport?.stop() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { transport?.stop() }
+        // The host ends by itself once its extensions have finished. It is not stopped
+        // when this request fails, because cleaning up below fails every request.
+        peer?.request("shutdown") { _ in }
+        // Longer than host.js gives its extensions to finish.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { transport?.stop() }
         cleanUp()
     }
 
@@ -293,6 +326,8 @@ final class ExtensionHost: CodeProvider {
     private func exited(_ code: Int?) {
         intelligence.log("Extensions", "The extension host exited\(code.map { " with code \($0)" } ?? "").\n")
         isRunning = false
+        isReady = false
+        problem = "The extensions stopped unexpectedly. The Output pane may say why."
         if intelligence.extensions === self { intelligence.extensions = nil }
         cleanUp()
     }
@@ -302,7 +337,7 @@ final class ExtensionHost: CodeProvider {
         features = [:]
         open = [:]
         statusItems = [:]
-        commands = []
+        views.hostStopped()
         debugTypes = []
         lastActive = ""
         for owner in intelligence.diagnosticOwners where owner.hasPrefix("ext:") { intelligence.clearDiagnostics(owner: owner) }
@@ -313,8 +348,10 @@ final class ExtensionHost: CodeProvider {
     private func configuration() -> [String: Any] {
         let s = AppState.shared.settings
         let editor: [String: Any] = [
-            "editor": ["tabSize": s.tabWidth, "insertSpaces": s.insertSpaces, "formatOnSave": s.formatOnSave, "detectIndentation": false],
+            "editor": ["tabSize": s.tabWidth, "insertSpaces": s.insertSpaces, "formatOnSave": s.formatOnSave, "detectIndentation": false,
+                       "fontFamily": s.fontName.isEmpty ? "Menlo" : s.fontName, "fontSize": s.fontSize, "fontWeight": "normal"],
             "files": ["eol": "\n", "encoding": "utf8", "autoSave": "off"],
+            "chat": ["fontSize": 13, "fontFamily": "default"],
         ]
         return ExtensionSettings.merge(editor, ExtensionSettings.shared.all(workspace: workspace.path))
     }
@@ -354,18 +391,28 @@ final class ExtensionHost: CodeProvider {
         }
     }
 
-    private func refreshCommands() {
-        peer?.request("commands.list", [String: Any]()) { [weak self] result in
-            guard let self, let list = (try? result.get()) as? [[String: Any]] else { return }
-            self.commands = list.compactMap { entry in
-                guard let id = entry["id"] as? String, let title = entry["title"] as? String else { return nil }
-                return (id, title)
-            }
-        }
+    /// Word to the host from the panes its extensions fill.
+    func notifyHost(_ method: String, _ params: [String: Any]) {
+        guard isRunning else { return }
+        peer?.notify(method, params)
     }
 
-    func run(command id: String, arguments: [Any] = []) {
-        peer?.request("command.execute", ["command": id, "arguments": arguments]) { [weak self] result in
+    func ask(_ method: String, _ params: [String: Any], completion: @escaping (Result<Any?, RPCFailure>) -> Void) {
+        guard isRunning, let peer else {
+            completion(.failure(RPCFailure(code: -1, message: "The extensions are not running")))
+            return
+        }
+        peer.request(method, params, completion: completion)
+    }
+
+    /// The number VS Code gives a kind of theme: 1 is light and 2 is dark.
+    private var themeKind: Int { T.isDark ? 2 : 1 }
+
+    func themeChanged() { notifyHost("theme.changed", ["kind": themeKind]) }
+
+    /// Runs an extension's command. One chosen from an editor's menu is given the document on show.
+    func run(command id: String, arguments: [Any] = [], fromMenu: Bool = false) {
+        peer?.request("command.execute", ["command": id, "arguments": arguments, "fromMenu": fromMenu]) { [weak self] result in
             if case .failure(let failure) = result { self?.intelligence.note("\(id) failed: \(failure.message)") }
         }
     }
@@ -409,6 +456,7 @@ final class ExtensionHost: CodeProvider {
     // MARK: From the host
 
     private func notified(_ method: String, _ p: [String: Any]) {
+        if views.notified(method, p) { return }
         switch method {
         case "providers.changed":
             var next: [String: [(Set<String>, Set<String>)]] = [:]
@@ -447,8 +495,6 @@ final class ExtensionHost: CodeProvider {
             } else {
                 intelligence.setProgress(id, [p["title"] as? String, p["message"] as? String].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ": "))
             }
-        case "extension.activated":
-            refreshCommands()
         case "extension.failed":
             intelligence.note("\(p["id"] as? String ?? "An extension") could not start: \(p["message"] as? String ?? "")")
         case "editor.reveal":
@@ -479,6 +525,7 @@ final class ExtensionHost: CodeProvider {
     }
 
     private func requested(_ method: String, _ p: [String: Any], _ reply: @escaping (Result<Any?, RPCFailure>) -> Void) {
+        if views.requested(method, p, reply) { return }
         let window = workspace.dock.window
         switch method {
         case "window.message":
@@ -615,6 +662,11 @@ final class ExtensionHost: CodeProvider {
         case "workbench.actions.view.problems", "workbench.panel.markers.view.focus": workspace.showTool(.problems)
         case "workbench.action.output.toggleOutput": workspace.showTool(.output)
         case "workbench.view.debug", "workbench.debug.action.focusRepl": workspace.showTool(.debug)
+        case "workbench.view.extensions": workspace.showTool(.extensions)
+        case "workbench.action.moveEditorToNewWindow":
+            if let ref = workspace.activeDock.activePane { workspace.moveToNewWindow(ref) }
+        case "workbench.action.closeActiveEditor":
+            if let ref = workspace.activeDock.activePane { workspace.requestClose([ref]) }
         default:
             intelligence.log("Extensions", "An extension ran the VS Code command “\(id)”, which Utopia does not have.\n")
             return nil

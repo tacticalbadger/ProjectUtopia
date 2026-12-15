@@ -51,15 +51,17 @@ You need the Xcode Command Line Tools and Rust (`rustup`).
 
 The top of `scripts/build.sh` says how to give it your notary credentials.
 
-There are four sets of tests:
+There are six sets of tests:
 
     cargo test --manifest-path core/Cargo.toml   # the Rust core
     swift run UtopiaChecks                       # the checks on a downloaded update, and an alliance's rules
     scripts/test-update-install.sh               # the script that puts an update in place
+    node scripts/test-exthost.js                 # the extension host, without the app
+    scripts/test-panes.sh                        # the window, the panes' menus, and what extensions show
     scripts/test-alliance.sh                     # Alliance, with copies of the app on this Mac
 
-The last one builds the app, opens Utopia windows on screen while it runs,
-and takes a few minutes.
+The last two build the app and open Utopia windows on screen while they run.
+Alliance's takes a few minutes.
 
 `UtopiaChecks` is a plain program, not a Swift test target: the Command Line
 Tools alone do not build Swift's test targets reliably.
@@ -70,12 +72,12 @@ Tools alone do not build Swift's test targets reliably.
 | --- | --- |
 | `core/` | The Rust core: file listing, the file index and fuzzy matching, search, git (by running your own `git`), the commit-graph layout, syntax highlighting, themes, unpacking extensions, running helper programs (language servers, debug adapters, the extension host) and carrying their messages, and the connection between two allied copies (`alliance.rs`). |
 | `Sources/CUtopiaCore/` | The C header through which Swift calls the core. |
-| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. `Alliance` is this copy's part in an alliance, `AllianceWorker` and `AlliancePrime` the two roles. |
+| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions, `ExtensionViews` and `WebviewPane` show what they draw; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. `Alliance` is this copy's part in an alliance, `AllianceWorker` and `AlliancePrime` the two roles. |
 | `Sources/UtopiaUpdate/` | The checks made on a downloaded update: its checksum, its code signature, and where the app sits. `Sources/UtopiaChecks/` tests them. |
 | `Sources/UtopiaAlliance/` | The rules of an alliance that need no window: where a port stands, when a run starts, what a worker allows, what is saved. `Sources/UtopiaChecks/` tests them too. |
-| `Resources/exthost/` | The extension host: a Node program that gives extensions the `vscode` API. `types.js` is the API's value types; `host.js` is everything else. |
+| `Resources/exthost/` | The extension host: a Node program that gives extensions the `vscode` API. `types.js` is the API's value types, `views.js` is web pages, diffs and the Extensions menu, `when.js` reads menu conditions, and `host.js` is everything else. |
 | `Resources/update/` | `install.sh`, which swaps a new version into place once the app has quit. |
-| `scripts/` | The build script, the icon generator, the installer's test and Alliance's. |
+| `scripts/` | The build script, the icon generator, and the tests of the installer, the extension host, the panes and Alliance. `fixtures/` holds the extension those tests use. |
 
 Settings and the workspace list are kept in
 `~/Library/Application Support/Utopia/state.json`. Settings for language
@@ -109,11 +111,21 @@ editors, settings, commands, diagnostics, the language-feature providers,
 output channels, messages and pickers, status-bar items, terminals, tasks and
 debug adapters.
 
-What an extension draws for itself does not appear: webviews, custom
-editors, tree views in the side bar, notebooks and the test explorer. Such
-calls are accepted and ignored, so an extension that also has language
-features still gives you those. The Output pane's "Extensions" channel lists
-any part of the API an extension asked for that Utopia does not have.
+It also shows the web pages an extension draws, such as Claude Code's chat.
+Right-click in any pane and choose **Extensions** to open one: the menu lists
+what each extension opens, its side bar views, and its other commands. A page
+opens in the group you clicked, is an ordinary pane from then on, and is there
+again after a restart if its extension can restore it. The Extensions pane has
+an **Open** button for the same thing. Diffs an extension proposes open as
+panes too.
+
+A page can read only the files its extension allows it, and opens links in
+your browser.
+
+Custom editors, tree views in the side bar, notebooks and the test explorer do
+not appear. Such calls are accepted and ignored, so an extension that also has
+language features still gives you those. The Output pane's "Extensions" channel
+lists any part of the API an extension asked for that Utopia does not have.
 
 ## Debugging
 
@@ -269,7 +281,7 @@ Every shortcut can be changed in the Keyboard Shortcuts pane (`⌥⌘,`).
 
 ## Not there yet
 
-- **Extension UI**: webviews, custom tree views, notebooks and the test
+- **Some extension UI**: custom editors, tree views, notebooks and the test
   explorer (see Extensions above).
 - **Semantic highlighting, inlay hints and code lenses** from language servers.
 - **Snippet tab stops**: a completion's first placeholder is selected, but Tab

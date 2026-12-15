@@ -148,7 +148,7 @@ final class KeyOutlineView: NSOutlineView {
         if row >= 0, !selectedRowIndexes.contains(row) {
             selectRowIndexes([row], byExtendingSelection: false)
         }
-        return menuProvider?(row)
+        return paneMenu(adding: menuProvider?(row))
     }
 }
 
@@ -171,7 +171,7 @@ final class KeyTableView: NSTableView {
         if row >= 0, !selectedRowIndexes.contains(row) {
             selectRowIndexes([row], byExtendingSelection: false)
         }
-        return menuProvider?(row)
+        return paneMenu(adding: menuProvider?(row))
     }
 }
 

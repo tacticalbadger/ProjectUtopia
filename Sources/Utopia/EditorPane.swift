@@ -119,7 +119,7 @@ final class CodeTextView: NSTextView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         pane?.addContextItems(to: menu)
-        return menu
+        return paneMenu(adding: menu)
     }
 
     // MARK: Code assistance
@@ -969,7 +969,7 @@ enum DiffRenderer {
 
     /// A read-only, scrolling text view for showing diffs.
     static func makeView() -> (NSScrollView, NSTextView) {
-        let scroll = NSTextView.scrollableTextView()
+        let scroll = PaneTextView.scrollableTextView()
         scroll.borderType = .noBorder
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true

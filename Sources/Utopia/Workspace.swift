@@ -168,12 +168,13 @@ final class WorkspaceController: DockHost {
         }
     }
 
-    /// Files deleted since the layout was saved are not reopened.
+    /// Files deleted since the layout was saved are not reopened, nor are
+    /// diffs between documents that an extension held.
     private static func prune(_ node: DockNode) {
         if node.isSplit {
             node.children.forEach(prune)
         } else {
-            node.tabs.removeAll { $0.kind == .editor && !FileManager.default.fileExists(atPath: $0.id) }
+            node.tabs.removeAll { $0.kind == .extensionDiff || ($0.kind == .editor && !FileManager.default.fileExists(atPath: $0.id)) }
             node.active = min(node.active, max(0, node.tabs.count - 1))
         }
     }
@@ -188,7 +189,7 @@ final class WorkspaceController: DockHost {
             } else {
                 n.tabs = n.tabs.compactMap { ref in
                     switch ref.kind {
-                    case .editor, .diff: return nil
+                    case .editor, .diff, .webview, .extensionDiff: return nil
                     case .terminal: return .newTerminal()
                     case .gitGraph, .sourceControl: return isRepo ? ref : nil
                     default: return ref
@@ -312,7 +313,7 @@ final class WorkspaceController: DockHost {
             }
         } else if ref.kind == .claude {
             model.dockAtRoot(edge: .right, with: ref)
-        } else if ref.kind == .remoteClaude {
+        } else if ref.kind == .remoteClaude || ref.kind == .extensionView {
             // Beside the Claude that runs here, when that is in the layout.
             if let g = model.groups.first(where: { g in g.tabs.contains { $0.kind == .claude } }) {
                 model.add(ref, to: g)
@@ -462,6 +463,7 @@ final class WorkspaceController: DockHost {
     func existingPane(_ ref: PaneRef) -> Pane? { panes[ref] }
 
     var editors: [EditorPane] { panes.values.compactMap { $0 as? EditorPane } }
+    var webviews: [WebviewPane] { panes.values.compactMap { $0 as? WebviewPane } }
 
     func pane(for ref: PaneRef) -> Pane {
         if let p = panes[ref] { return p }
@@ -558,6 +560,7 @@ final class WorkspaceController: DockHost {
         dock.applyTheme()
         floats.forEach { $0.applyTheme() }
         panes.values.forEach { $0.applyTheme() }
+        if extensionsStarted { extensionHost.themeChanged() }
     }
 
     func settingsChanged() {
@@ -580,6 +583,8 @@ final class WorkspaceController: DockHost {
     func paneTitle(for ref: PaneRef) -> String { panes[ref]?.title ?? ref.defaultTitle }
 
     func paneIsDirty(_ ref: PaneRef) -> Bool { panes[ref]?.isDirty ?? false }
+
+    func paneIcon(_ ref: PaneRef) -> NSImage? { (panes[ref] as? WebviewPane)?.icon }
 
     func paneDidShow(_ ref: PaneRef) {
         pane(for: ref).didShow()
@@ -611,6 +616,11 @@ final class WorkspaceController: DockHost {
 
     func dockChanged() {
         window?.layoutChanged(in: self)
+        if extensionsStarted { extensionHost.views.refresh() }
+    }
+
+    func addExtensionItems(to menu: NSMenu, dock: DockView, group: DockNode) {
+        extensionHost.views.addItems(to: menu, dock: dock, group: group)
     }
 
     func beginPaneDrag() {
@@ -668,6 +678,8 @@ enum PaneFactory {
         case .debug: return DebugPane(workspace: workspace, ref: ref)
         case .alliance: return AlliancePane(workspace: workspace, ref: ref)
         case .remoteClaude: return RemoteClaudePane(workspace: workspace, ref: ref)
+        case .webview, .extensionView: return WebviewPane(workspace: workspace, ref: ref)
+        case .extensionDiff: return ExtensionDiffPane(workspace: workspace, ref: ref)
         }
     }
 }

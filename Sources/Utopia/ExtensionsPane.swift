@@ -42,10 +42,14 @@ final class ExtensionsModel: ObservableObject {
     @Published var borrowable: [InstalledCode] = ExtensionCatalog.borrowable()
     @Published var showBorrowable = false
     @Published var revision = 0
+    /// The extensions that have something of their own to open, by id.
+    @Published var openable: Set<String> = []
+    private weak var workspace: WorkspaceController?
     private var generation = 0
     private var observers: [NSObjectProtocol] = []
 
-    init() {
+    init(workspace: WorkspaceController) {
+        self.workspace = workspace
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: .themeChanged, object: nil, queue: .main) { [weak self] _ in
             self?.revision += 1
@@ -54,8 +58,18 @@ final class ExtensionsModel: ObservableObject {
             self?.onDisk = ExtensionCatalog.installed()
             self?.borrowable = ExtensionCatalog.borrowable()
         })
+        observers.append(center.addObserver(forName: .extensionMenusChanged, object: workspace, queue: .main) { [weak self] _ in
+            self?.readMenus()
+        })
+        readMenus()
         search()
     }
+
+    private func readMenus() {
+        openable = Set((workspace?.extensionHost.views.menus ?? []).filter { !($0.openers.isEmpty && $0.views.isEmpty) }.map(\.id))
+    }
+
+    func open(_ id: String) { workspace?.extensionHost.views.open(extension: id) }
 
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -165,7 +179,7 @@ struct ExtensionsView: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Extensions").font(.system(size: 15, weight: .semibold)).foregroundColor(.theme(.fg))
-                Text("From the Open VSX registry of VS Code extensions. Themes, language support, linters, formatters and debuggers work. What an extension draws itself — its own side views and web pages — does not appear in Utopia.")
+                Text("From the Open VSX registry of VS Code extensions. To open one that has pages of its own, such as a chat, press Open beside it here, or right-click in any pane and choose Extensions.")
                     .font(.system(size: 12)).foregroundColor(.theme(.muted)).fixedSize(horizontal: false, vertical: true)
                 Text(model.runtimeNote).font(.system(size: 11.5)).foregroundColor(.theme(.muted))
                 if !model.onDisk.isEmpty {
@@ -179,6 +193,7 @@ struct ExtensionsView: View {
                                 Text(ext.version).font(.system(size: 11)).foregroundColor(.theme(.muted))
                                 Text(ext.summary).font(.system(size: 11)).foregroundColor(.theme(.muted)).lineLimit(1)
                                 Spacer()
+                                if model.openable.contains(ext.id) { Button("Open") { model.open(ext.id) }.controlSize(.small) }
                                 Button("Remove") { ExtensionCatalog.uninstall(ext) }.controlSize(.small)
                             }
                         }
@@ -210,6 +225,7 @@ struct ExtensionsView: View {
                                     Text(ext.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.theme(.fg))
                                     Text(ext.origin == .vscodeBundled ? "built into VS Code" : ext.id).font(.system(size: 11)).foregroundColor(.theme(.muted)).lineLimit(1)
                                     Spacer()
+                                    if model.openable.contains(ext.id) { Button("Open") { model.open(ext.id) }.controlSize(.small) }
                                 }
                             }
                         }
@@ -306,7 +322,7 @@ private struct ExtensionRow: View {
 }
 
 final class ExtensionsPane: Pane {
-    let model = ExtensionsModel()
+    private(set) lazy var model = ExtensionsModel(workspace: workspace)
     private lazy var host = NSHostingView(rootView: ExtensionsView(model: model))
 
     override var view: NSView { host }

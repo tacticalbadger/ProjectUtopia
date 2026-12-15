@@ -10,7 +10,7 @@ final class SourceControlPane: Pane, NSTableViewDataSource, NSTableViewDelegate 
     private let container = FlippedView()
     private let branchLabel = makeLabel("", size: 12, weight: .medium)
     private var syncButtons: [IconButton] = []
-    private let messageScroll = NSTextView.scrollableTextView()
+    private let messageScroll = PaneTextView.scrollableTextView()
     private var messageView: NSTextView { messageScroll.documentView as! NSTextView }
     private let commitButton = ActionButton(title: "Commit")
     private let hint = makeLabel("", size: 12)

@@ -4,6 +4,9 @@ enum PaneKind: String, Codable {
     case explorer, search, sourceControl, gitGraph, terminal, claude, editor, diff, settings, extensions
     case keys, problems, output, debug
     case alliance, remoteClaude
+    /// What an extension shows: a page in a tab, one of its side bar views (by
+    /// the view's id), and a diff between documents of its own.
+    case webview, extensionView, extensionDiff
 }
 
 /// Names one pane. Tool panes have one instance per workspace; editors are
@@ -39,6 +42,8 @@ struct PaneRef: Codable, Hashable {
         case .debug: return "Debug"
         case .alliance: return "Alliance"
         case .remoteClaude: return "Claude on the Worker"
+        case .webview, .extensionView: return "Extension"
+        case .extensionDiff: return "Diff"
         }
     }
 
@@ -60,6 +65,8 @@ struct PaneRef: Codable, Hashable {
         case .debug: return "ladybug"
         case .alliance: return "link"
         case .remoteClaude: return "sparkle"
+        case .webview, .extensionView: return "puzzlepiece.extension"
+        case .extensionDiff: return "plusminus"
         }
     }
 }
