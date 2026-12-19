@@ -1,4 +1,6 @@
 import AppKit
+// The layout tree is a module of its own; this makes it known to the whole app.
+@_exported import UtopiaDock
 
 extension NSPasteboard.PasteboardType {
     static let utopiaPane = NSPasteboard.PasteboardType("app.utopia.pane")

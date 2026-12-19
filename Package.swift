@@ -20,16 +20,20 @@ let package = Package(
         // The rules of an alliance that need no window: where a port stands,
         // when a run starts, what a worker allows, what is saved.
         .target(name: "UtopiaAlliance", path: "Sources/UtopiaAlliance"),
-        // `swift run UtopiaChecks` tests UtopiaUpdate and UtopiaAlliance. It is a plain program
+        // The pane layout: the tree of rows and columns, and the rules for
+        // rearranging and resizing it. They need no window either.
+        .target(name: "UtopiaDock", path: "Sources/UtopiaDock"),
+        // `swift run UtopiaChecks` tests UtopiaUpdate, UtopiaAlliance and UtopiaDock. It is a plain program
         // because the Command Line Tools alone cannot build Swift's test targets reliably.
         .executableTarget(
-            name: "UtopiaChecks", dependencies: ["UtopiaUpdate", "UtopiaAlliance"], path: "Sources/UtopiaChecks"),
+            name: "UtopiaChecks", dependencies: ["UtopiaUpdate", "UtopiaAlliance", "UtopiaDock"], path: "Sources/UtopiaChecks"),
         .executableTarget(
             name: "Utopia",
             dependencies: [
                 "CUtopiaCore",
                 "UtopiaUpdate",
                 "UtopiaAlliance",
+                "UtopiaDock",
                 .product(name: "SwiftTerm", package: "SwiftTerm"),
             ],
             path: "Sources/Utopia",

@@ -54,7 +54,7 @@ The top of `scripts/build.sh` says how to give it your notary credentials.
 There are six sets of tests:
 
     cargo test --manifest-path core/Cargo.toml   # the Rust core
-    swift run UtopiaChecks                       # the checks on a downloaded update, and an alliance's rules
+    swift run UtopiaChecks                       # the checks on a downloaded update, an alliance's rules, and the pane layout
     scripts/test-update-install.sh               # the script that puts an update in place
     node scripts/test-exthost.js                 # the extension host, without the app
     scripts/test-panes.sh                        # the window, the panes' menus, and what extensions show
@@ -72,9 +72,10 @@ Tools alone do not build Swift's test targets reliably.
 | --- | --- |
 | `core/` | The Rust core: file listing, the file index and fuzzy matching, search, git (by running your own `git`), the commit-graph layout, syntax highlighting, themes, unpacking extensions, running helper programs (language servers, debug adapters, the extension host) and carrying their messages, and the connection between two allied copies (`alliance.rs`). |
 | `Sources/CUtopiaCore/` | The C header through which Swift calls the core. |
-| `Sources/Utopia/` | The app. `DockModel` and `DockView` are the pane system; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions, `ExtensionViews` and `WebviewPane` show what they draw; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. `Alliance` is this copy's part in an alliance, `AllianceWorker` and `AlliancePrime` the two roles. |
+| `Sources/Utopia/` | The app. `DockView` is the pane system, laid out by `Sources/UtopiaDock/`; `Workspace` owns one workspace's panes and windows; `MainWindow` owns the main window and the workspace list; each `…Pane.swift` is one kind of pane. `LSP`, `Intelligence` and `CodeAssist` are code intelligence; `ExtensionHost` runs extensions, `ExtensionViews` and `WebviewPane` show what they draw; `Debugger` is debugging; `Keymap` is shortcuts; `Updater` is updates. `Alliance` is this copy's part in an alliance, `AllianceWorker` and `AlliancePrime` the two roles. |
 | `Sources/UtopiaUpdate/` | The checks made on a downloaded update: its checksum, its code signature, and where the app sits. `Sources/UtopiaChecks/` tests them. |
 | `Sources/UtopiaAlliance/` | The rules of an alliance that need no window: where a port stands, when a run starts, what a worker allows, what is saved. `Sources/UtopiaChecks/` tests them too. |
+| `Sources/UtopiaDock/` | The pane layout: the tree of rows and columns, and the rules for rearranging and resizing it. They need no window, and `Sources/UtopiaChecks/` tests them. |
 | `Resources/exthost/` | The extension host: a Node program that gives extensions the `vscode` API. `types.js` is the API's value types, `views.js` is web pages, diffs and the Extensions menu, `when.js` reads menu conditions, and `host.js` is everything else. |
 | `Resources/update/` | `install.sh`, which swaps a new version into place once the app has quit. |
 | `scripts/` | The build script, the icon generator, and the tests of the installer, the extension host, the panes and Alliance. `fixtures/` holds the extension those tests use. |
