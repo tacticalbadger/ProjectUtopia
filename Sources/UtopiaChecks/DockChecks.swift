@@ -266,4 +266,104 @@ func dockChecks() {
         try expectEqual(shape(try unwrap(layout.node(id: own.splitID))), "row(explorer, editor:a, editor:b)")
         try expectEqual(own.index, 0)
     }
+
+    group("Moving a line")
+
+    check("only the panes at the line change") {
+        let layout = ownerLayout()
+        let before = ownerLayout()
+        let beside = try line(above: false, .editor, "a", in: layout)
+        try expectEqual(layout.position(of: beside, in: dockSize), 280)
+        layout.move(beside, to: 320, in: dockSize)
+        try expectEqual(try frame(.explorer, in: layout), CGRect(x: 0, y: 0, width: 320, height: 424))
+        try expectEqual(try frame(.gitGraph, in: layout), CGRect(x: 0, y: 425, width: 320, height: 423))
+        try expectEqual(try frame(.editor, "a", in: layout), CGRect(x: 321, y: 0, width: 337, height: 593))
+        try expectEqual(try frame(.terminal, in: layout), CGRect(x: 321, y: 594, width: 337, height: 254))
+        for (kind, id) in [(PaneKind.editor, "b" as String?), (.claude, nil), (.webview, nil)] {
+            try expectEqual(try frame(kind, id, in: layout), try frame(kind, id, in: before))
+        }
+    }
+
+    check("the line stops when a pane at it is at its smallest") {
+        let layout = ownerLayout()
+        let beside = try line(above: false, .editor, "a", in: layout)
+        try expectEqual(layout.limits(of: beside, in: dockSize), 70...587)
+        try expectEqual(layout.settle(beside, at: 10, in: dockSize), 70)
+        try expectEqual(layout.settle(beside, at: 900, in: dockSize), 587)
+        try expectEqual(layout.settle(beside, at: 300.4, in: dockSize), 300)
+    }
+
+    check("a pane already too small is not made smaller") {
+        let narrow = CGSize(width: 300, height: 848)
+        let layout = ownerLayout()
+        let beside = try line(above: false, .editor, "a", in: layout)
+        try expectEqual(try frame(.explorer, in: layout, size: narrow).width, 60)
+        try expectEqual(try frame(.editor, "a", in: layout, size: narrow).width, 80)
+        try expectEqual(layout.limits(of: beside, in: narrow), 60...70)
+        layout.move(beside, to: try unwrap(layout.settle(beside, at: 200, in: narrow)), in: narrow)
+        try expectEqual(try frame(.editor, "a", in: layout, size: narrow).width, 70)
+        func fractions(_ node: DockNode) -> [Double] { node.fractions + node.children.flatMap(fractions) }
+        try expect(fractions(layout.root).allSatisfy { $0 > 0 && $0.isFinite }, "\(fractions(layout.root))")
+    }
+
+    check("a line snaps level with the line across") {
+        let layout = ownerLayout()
+        let under = try line(above: true, .gitGraph, in: layout)
+        try expectEqual(layout.position(of: under, in: dockSize), 424)
+        try expectEqual(layout.snaps(for: under, in: dockSize), [593])
+        try expectEqual(layout.settle(under, at: 589, in: dockSize), 593)
+        try expectEqual(layout.settle(under, at: 599, in: dockSize), 593)
+        try expectEqual(layout.settle(under, at: 586, in: dockSize), 586)
+    }
+
+    check("level lines make a crossing, and each stretch then moves alone") {
+        let layout = ownerLayout()
+        layout.move(try line(above: true, .gitGraph, in: layout), to: 593, in: dockSize)
+        try expectEqual(try frame(.gitGraph, in: layout), CGRect(x: 0, y: 594, width: 280, height: 254))
+        let beside = try line(above: false, .editor, "a", in: layout)
+        let stretch = try unwrap(layout.stretch(of: beside, at: CGPoint(x: 280, y: 100), in: dockSize))
+        try expectEqual(stretch, DockStretch(line: beside, from: 0, to: 593, band: 0))
+        let own = layout.isolate(stretch, in: dockSize)
+        layout.move(own, to: 240, in: dockSize)
+        try expectEqual(try frame(.explorer, in: layout), CGRect(x: 0, y: 0, width: 240, height: 593))
+        try expectEqual(try frame(.editor, "a", in: layout), CGRect(x: 241, y: 0, width: 417, height: 593))
+        try expectEqual(try frame(.editor, "b", in: layout), CGRect(x: 659, y: 0, width: 377, height: 593))
+        try expectEqual(try frame(.gitGraph, in: layout), CGRect(x: 0, y: 594, width: 280, height: 254))
+        try expectEqual(try frame(.terminal, in: layout), CGRect(x: 281, y: 594, width: 377, height: 254))
+    }
+
+    check("a staggered stretch snaps back level") {
+        let layout = ownerLayout()
+        let under = try line(above: true, .terminal, in: layout)
+        let own = layout.isolate(try unwrap(layout.stretch(of: under, at: CGPoint(x: 900, y: 593), in: dockSize)), in: dockSize)
+        layout.move(own, to: 500, in: dockSize)
+        try expectEqual(try frame(.editor, "b", in: layout), CGRect(x: 659, y: 0, width: 377, height: 500))
+        try expectEqual(try frame(.claude, in: layout), CGRect(x: 659, y: 501, width: 377, height: 347))
+        try expectEqual(try frame(.terminal, in: layout), CGRect(x: 281, y: 594, width: 377, height: 254))
+        try expect(layout.snaps(for: own, in: dockSize).contains(593))
+        try expectEqual(layout.settle(own, at: 590, in: dockSize), 593)
+    }
+
+    check("a line that is not there does not move") {
+        let layout = ownerLayout()
+        let before = groupFrames(layout)
+        let none = DockLine(splitID: "no such split", index: 0)
+        try expectEqual(layout.position(of: none, in: dockSize), nil)
+        try expectEqual(layout.limits(of: none, in: dockSize), nil)
+        try expectEqual(layout.settle(none, at: 100, in: dockSize), nil)
+        try expectEqual(layout.snaps(for: none, in: dockSize), [])
+        layout.move(none, to: 100, in: dockSize)
+        try expectEqual(furthest(before, groupFrames(layout)), 0)
+    }
+
+    check("a resized layout is read back as it was saved") {
+        let layout = ownerLayout()
+        layout.move(try line(above: true, .gitGraph, in: layout), to: 593, in: dockSize)
+        let beside = try line(above: false, .editor, "a", in: layout)
+        let own = layout.isolate(try unwrap(layout.stretch(of: beside, at: CGPoint(x: 280, y: 100), in: dockSize)), in: dockSize)
+        layout.move(own, to: 240, in: dockSize)
+        let again = DockLayout(root: layout.root.copy())
+        try expectEqual(shape(again.root), shape(layout.root))
+        try expectEqual(furthest(groupFrames(layout), groupFrames(again)), 0)
+    }
 }

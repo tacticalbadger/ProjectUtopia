@@ -231,3 +231,109 @@ extension DockLayout {
         return DockLine(splitID: own.id, index: place - 1)
     }
 }
+
+// MARK: - Moving a line
+
+extension DockLayout {
+    /// The smallest a pane is made by dragging, in points.
+    public static let minimumPane: Double = 70
+    /// How near a line must come to a neighbouring line to snap level with it.
+    public static let snapDistance: Double = 6
+
+    /// Where a line is: the far edge of the child before it, along its split,
+    /// in the dock's coordinates.
+    public func position(of line: DockLine, in size: CGSize) -> Double? {
+        guard let (split, before, _) = sides(of: line), let frame = frames(in: size)[before.id] else { return nil }
+        return Double(split.vertical ? frame.maxY : frame.maxX)
+    }
+
+    /// The panes of a node that touch its last edge along a direction when
+    /// `atEnd`, else its first.
+    private func panes(of node: DockNode, atEnd: Bool, vertical: Bool) -> [DockNode] {
+        guard node.isSplit else { return [node] }
+        if node.vertical == vertical {
+            guard let nearest = atEnd ? node.children.last : node.children.first else { return [] }
+            return panes(of: nearest, atEnd: atEnd, vertical: vertical)
+        }
+        return node.children.flatMap { panes(of: $0, atEnd: atEnd, vertical: vertical) }
+    }
+
+    /// How far a line can go each way before a pane that touches it is at its
+    /// smallest. A pane already smaller allows no movement towards it.
+    public func limits(of line: DockLine, in size: CGSize) -> ClosedRange<Double>? {
+        let frames = frames(in: size)
+        guard let (split, before, after) = sides(of: line), let frame = frames[before.id] else { return nil }
+        let at = Double(split.vertical ? frame.maxY : frame.maxX)
+        func slack(_ node: DockNode, atEnd: Bool) -> Double {
+            panes(of: node, atEnd: atEnd, vertical: split.vertical).map { pane in
+                let length = frames[pane.id].map { Double(split.vertical ? $0.height : $0.width) } ?? 0
+                return max(0, length - DockLayout.minimumPane)
+            }.min() ?? 0
+        }
+        return (at - slack(before, atEnd: true))...(at + slack(after, atEnd: false))
+    }
+
+    /// The positions a line snaps to: the boundaries of the splits beside its
+    /// own that lie the same way. Level with one of them, the line between
+    /// the two splits has a crossing there.
+    public func snaps(for line: DockLine, in size: CGSize) -> [Double] {
+        guard let (split, _, _) = sides(of: line), let parent = split.parent,
+              let place = parent.children.firstIndex(where: { $0 === split }) else { return [] }
+        let frames = frames(in: size)
+        var out: [Double] = []
+        for beside in [place - 1, place + 1] where parent.children.indices.contains(beside) {
+            let neighbour = parent.children[beside]
+            guard neighbour.isSplit, neighbour.vertical == split.vertical else { continue }
+            out += neighbour.children.dropLast().compactMap { child in
+                frames[child.id].map { Double(split.vertical ? $0.maxY : $0.maxX) }
+            }
+        }
+        return out.sorted()
+    }
+
+    /// The position a drag aiming at `wanted` gives a line: a whole point,
+    /// inside its limits, and level with a neighbouring line when within
+    /// reach of one.
+    public func settle(_ line: DockLine, at wanted: Double, in size: CGSize) -> Double? {
+        guard let limits = limits(of: line, in: size) else { return nil }
+        let held = min(max(wanted.rounded(), limits.lowerBound), limits.upperBound)
+        let level = snaps(for: line, in: size)
+            .filter { limits.contains($0) && abs($0 - held) <= DockLayout.snapDistance }
+            .min { abs($0 - held) < abs($1 - held) }
+        return level ?? held
+    }
+
+    /// Moves a line, changing only the panes that touch it. On each side a
+    /// split lying along the movement gives all of the change to its child
+    /// nearest the line and keeps the others at their size in points; a split
+    /// lying across it passes the change to every child.
+    public func move(_ line: DockLine, to position: Double, in size: CGSize) {
+        let frames = frames(in: size)
+        guard let (split, before, after) = sides(of: line), let frame = frames[before.id] else { return }
+        func length(_ node: DockNode) -> Double {
+            frames[node.id].map { Double(split.vertical ? $0.height : $0.width) } ?? 0
+        }
+        let was = Double(split.vertical ? frame.maxY : frame.maxX)
+        let change = min(max(position - was, -length(before)), length(after))
+        guard change != 0 else { return }
+
+        func resize(_ node: DockNode, _ changes: [Int: Double]) {
+            var sizes = node.children.map(length)
+            for (index, change) in changes { sizes[index] += change }
+            node.fractions = DockLayout.fractions(sizes: sizes)
+        }
+        func absorb(_ node: DockNode, atEnd: Bool, by change: Double) {
+            guard node.isSplit, !node.children.isEmpty else { return }
+            if node.vertical == split.vertical {
+                let nearest = atEnd ? node.children.count - 1 : 0
+                resize(node, [nearest: change])
+                absorb(node.children[nearest], atEnd: atEnd, by: change)
+            } else {
+                node.children.forEach { absorb($0, atEnd: atEnd, by: change) }
+            }
+        }
+        resize(split, [line.index: change, line.index + 1: -change])
+        absorb(before, atEnd: true, by: change)
+        absorb(after, atEnd: false, by: -change)
+    }
+}
