@@ -21,7 +21,7 @@ func thousandths(_ fractions: [Double]) -> [Double] {
     fractions.map { ($0 * 1000).rounded() }
 }
 
-private func pane(_ kind: PaneKind) -> DockNode { DockNode(group: [.tool(kind)]) }
+func pane(_ kind: PaneKind) -> DockNode { DockNode(group: [.tool(kind)]) }
 
 /// The layout these rules were written for, as its owner uses it:
 ///
@@ -45,6 +45,35 @@ let dockSize = CGSize(width: 1400, height: 848)
 func frame(_ kind: PaneKind, _ id: String? = nil, in layout: DockLayout, size: CGSize = dockSize) throws -> CGRect {
     let group = try unwrap(layout.groups.first { $0.tabs.contains { $0.kind == kind && (id == nil || $0.id == id) } })
     return try unwrap(layout.frames(in: size)[group.id])
+}
+
+/// Where every group lies, by its id.
+func groupFrames(_ layout: DockLayout, size: CGSize = dockSize) -> [String: CGRect] {
+    let all = layout.frames(in: size)
+    return Dictionary(uniqueKeysWithValues: layout.groups.map { ($0.id, all[$0.id] ?? .zero) })
+}
+
+/// The most any edge of any group differs between two sets of frames.
+func furthest(_ a: [String: CGRect], _ b: [String: CGRect]) -> Double {
+    var most = a.count == b.count ? 0.0 : Double.infinity
+    for (id, was) in a {
+        guard let now = b[id] else { return .infinity }
+        most = max(most, abs(was.minX - now.minX), abs(was.maxX - now.maxX), abs(was.minY - now.minY), abs(was.maxY - now.maxY))
+    }
+    return most
+}
+
+/// The line just before the group holding a pane: above it when `above` is
+/// true, to its left otherwise. It may belong to a split further up.
+func line(above: Bool, _ kind: PaneKind, _ id: String? = nil, in layout: DockLayout) throws -> DockLine {
+    var node = try unwrap(layout.groups.first { $0.tabs.contains { $0.kind == kind && (id == nil || $0.id == id) } })
+    while let parent = node.parent {
+        if parent.vertical == above, let i = parent.children.firstIndex(where: { $0 === node }), i > 0 {
+            return DockLine(splitID: parent.id, index: i - 1)
+        }
+        node = parent
+    }
+    throw Failed(description: "no line \(above ? "above" : "left of") \(kind.rawValue)")
 }
 
 func dockChecks() {
@@ -111,5 +140,130 @@ func dockChecks() {
         try expect(layout.node(id: editors.id) === editors)
         try expect(layout.node(id: layout.root.id) === layout.root)
         try expect(layout.node(id: "no such node") == nil)
+    }
+
+    group("Stretches of a line")
+
+    check("a line with no crossing is one stretch") {
+        let layout = ownerLayout()
+        let beside = try line(above: false, .editor, "a", in: layout)
+        try expectEqual(layout.stretch(of: beside, at: CGPoint(x: 280, y: 100), in: dockSize),
+                        DockStretch(line: beside, from: 0, to: 848, band: nil))
+    }
+
+    check("a crossing divides a line into stretches") {
+        let layout = ownerLayout()
+        let before = shape(layout.root)
+        let under = try line(above: true, .terminal, in: layout)
+        try expectEqual(layout.stretch(of: under, at: CGPoint(x: 400, y: 593), in: dockSize),
+                        DockStretch(line: under, from: 281, to: 658, band: 0))
+        try expectEqual(layout.stretch(of: under, at: CGPoint(x: 900, y: 593), in: dockSize),
+                        DockStretch(line: under, from: 659, to: 1036, band: 1))
+        try expectEqual(shape(layout.root), before)
+    }
+
+    check("there is no stretch of a line that is not there") {
+        let layout = ownerLayout()
+        try expectEqual(layout.stretch(of: DockLine(splitID: "no such split", index: 0), at: .zero, in: dockSize), nil)
+        try expectEqual(layout.stretch(of: DockLine(splitID: layout.root.id, index: 2), at: .zero, in: dockSize), nil)
+        try expectEqual(layout.stretch(of: DockLine(splitID: layout.root.id, index: -1), at: .zero, in: dockSize), nil)
+    }
+
+    check("making a stretch a line of its own moves no pane") {
+        let layout = ownerLayout()
+        let before = groupFrames(layout)
+        let under = try line(above: true, .terminal, in: layout)
+        let stretch = try unwrap(layout.stretch(of: under, at: CGPoint(x: 900, y: 593), in: dockSize))
+        let own = layout.isolate(stretch, in: dockSize)
+        try expectEqual(shape(layout.root), "row(column(explorer, gitGraph), column(editor:a, terminal), column(editor:b, claude), webview)")
+        try expectEqual(furthest(before, groupFrames(layout)), 0)
+        let split = try unwrap(layout.node(id: own.splitID))
+        try expectEqual(shape(split), "column(editor:b, claude)")
+        try expectEqual(own.index, 0)
+    }
+
+    check("a whole line is left as it is") {
+        let layout = ownerLayout()
+        let before = shape(layout.root)
+        let beside = try line(above: false, .editor, "a", in: layout)
+        let stretch = try unwrap(layout.stretch(of: beside, at: CGPoint(x: 280, y: 100), in: dockSize))
+        try expectEqual(layout.isolate(stretch, in: dockSize), beside)
+        try expectEqual(shape(layout.root), before)
+    }
+
+    check("boundaries a point apart are a crossing, two points apart are not") {
+        let layout = ownerLayout()
+        let under = try line(above: true, .terminal, in: layout)
+        let lower = try unwrap(layout.group(containing: .tool(.terminal))?.parent)
+        lower.fractions = DockLayout.fractions(sizes: [378, 376])
+        let before = groupFrames(layout)
+        let stretch = try unwrap(layout.stretch(of: under, at: CGPoint(x: 900, y: 593), in: dockSize))
+        try expectEqual(stretch.band, 1)
+        layout.isolate(stretch, in: dockSize)
+        try expectEqual(shape(layout.root), "row(column(explorer, gitGraph), column(editor:a, terminal), column(editor:b, claude), webview)")
+        try expect(furthest(before, groupFrames(layout)) <= 1, "a pane moved by \(furthest(before, groupFrames(layout)))")
+
+        let apart = ownerLayout()
+        let line = try line(above: true, .terminal, in: apart)
+        try unwrap(apart.group(containing: .tool(.terminal))?.parent).fractions = DockLayout.fractions(sizes: [379, 375])
+        try expectEqual(apart.stretch(of: line, at: CGPoint(x: 900, y: 593), in: dockSize)?.band, nil)
+    }
+
+    check("a line that stops deeper inside is not a crossing") {
+        // row(column(g1, row(x, column(y1, y2))), column(r1, r2)), with the
+        // line between r1 and r2 level with the one between y1 and y2.
+        let ys = DockNode(split: [pane(.search), pane(.problems)], vertical: true, fractions: [0.5, 0.5])
+        let inner = DockNode(split: [pane(.output), ys], vertical: false, fractions: [0.5, 0.5])
+        let left = DockNode(split: [pane(.explorer), inner], vertical: true, fractions: [0.3, 0.7])
+        let right = DockNode(split: [pane(.terminal), pane(.claude)], vertical: true, fractions: DockLayout.fractions(sizes: [551, 296]))
+        let layout = DockLayout(root: DockNode(split: [left, right], vertical: false, fractions: [0.5, 0.5]))
+        try expectEqual(try frame(.search, in: layout).maxY, 551)
+        try expectEqual(try frame(.terminal, in: layout).maxY, 551)
+        let between = DockLine(splitID: layout.root.id, index: 0)
+        try expectEqual(layout.stretch(of: between, at: CGPoint(x: 699, y: 700), in: dockSize)?.band, nil)
+    }
+
+    check("three panes against two: a band keeps the line between its own") {
+        let left = DockNode(split: [pane(.explorer), pane(.search), pane(.gitGraph)], vertical: true, fractions: [0.25, 0.25, 0.5])
+        let right = DockNode(split: [pane(.terminal), pane(.claude)], vertical: true, fractions: DockLayout.fractions(sizes: [425, 422]))
+        let layout = DockLayout(root: DockNode(split: [left, right], vertical: false, fractions: [0.5, 0.5]))
+        let before = groupFrames(layout)
+        let between = DockLine(splitID: layout.root.id, index: 0)
+        let upper = try unwrap(layout.stretch(of: between, at: CGPoint(x: 699, y: 100), in: dockSize))
+        try expectEqual(upper, DockStretch(line: between, from: 0, to: 425, band: 0))
+        let lower = try unwrap(layout.stretch(of: between, at: CGPoint(x: 699, y: 700), in: dockSize))
+        try expectEqual(lower, DockStretch(line: between, from: 426, to: 848, band: 1))
+        let own = layout.isolate(lower, in: dockSize)
+        try expectEqual(shape(layout.root), "column(row(column(explorer, search), terminal), row(gitGraph, claude))")
+        try expectEqual(furthest(before, groupFrames(layout)), 0)
+        try expectEqual(shape(try unwrap(layout.node(id: own.splitID))), "row(gitGraph, claude)")
+        try expectEqual(own.index, 0)
+    }
+
+    check("an empty group for files counts as a pane") {
+        let layout = ownerLayout(firstEditor: DockNode(group: [], editorHome: true))
+        let before = groupFrames(layout)
+        let under = try line(above: true, .terminal, in: layout)
+        let stretch = try unwrap(layout.stretch(of: under, at: CGPoint(x: 400, y: 593), in: dockSize))
+        try expectEqual(stretch, DockStretch(line: under, from: 281, to: 658, band: 0))
+        let own = layout.isolate(stretch, in: dockSize)
+        try expectEqual(shape(layout.root), "row(column(explorer, gitGraph), column(empty, terminal), column(editor:b, claude), webview)")
+        try expectEqual(furthest(before, groupFrames(layout)), 0)
+        try expectEqual(shape(try unwrap(layout.node(id: own.splitID))), "column(empty, terminal)")
+    }
+
+    check("a stretch between rows that hold rows: the parts join their band") {
+        // Level lines either side of the line beside the Explorer.
+        let layout = ownerLayout()
+        try unwrap(layout.group(containing: .tool(.explorer))?.parent).fractions = DockLayout.fractions(sizes: [593, 254])
+        let before = groupFrames(layout)
+        let beside = try line(above: false, .editor, "a", in: layout)
+        let stretch = try unwrap(layout.stretch(of: beside, at: CGPoint(x: 280, y: 100), in: dockSize))
+        try expectEqual(stretch, DockStretch(line: beside, from: 0, to: 593, band: 0))
+        let own = layout.isolate(stretch, in: dockSize)
+        try expectEqual(shape(layout.root), "row(column(row(explorer, editor:a, editor:b), row(gitGraph, terminal, claude)), webview)")
+        try expectEqual(furthest(before, groupFrames(layout)), 0)
+        try expectEqual(shape(try unwrap(layout.node(id: own.splitID))), "row(explorer, editor:a, editor:b)")
+        try expectEqual(own.index, 0)
     }
 }
