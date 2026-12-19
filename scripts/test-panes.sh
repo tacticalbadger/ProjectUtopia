@@ -98,8 +98,12 @@ same "there is a layout to resize" "${BUILT%% |*}" "row(column(explorer+sourceCo
 X=$(part "$BUILT" explorer 3); X=${X:-0}
 Y1=$(part "$BUILT" search 2); Y1=$((${Y1:-1} - 1))
 Y2=$(part "$BUILT" terminal 2); Y2=$((${Y2:-1} - 1))
-run "$SHOWN;drag:$X,300,$((X + 40)),300;layout:plain;drag:$((X + 40)),300,$X,300,alt;layout:held;drag:150,$Y1,150,$Y1,alt;layout:clicked;drag:150,$Y1,150,$((Y2 - 3)),alt;layout:level;drag:$X,200,$((X - 30)),200,alt;layout:stretch"
+H=$(($(part "$BUILT" search 2) + $(part "$BUILT" search 4)))
+run "$SHOWN;stretch:$X,200;stretch:150,300;drag:$X,300,$((X + 40)),300;layout:plain;drag:$((X + 40)),300,$X,300,alt;layout:held;drag:150,$Y1,150,$Y1,alt;layout:clicked;drag:150,$Y1,150,$((Y2 - 3)),alt;layout:level;stretch:$X,200;drag:$X,200,$((X - 30)),200,alt;layout:stretch"
 PLAIN=$(said plain); HELD=$(said held); CLICKED=$(said clicked); LEVEL=$(said level); STRETCH=$(said stretch)
+logged "with no crossing, ⌥ would move the whole line" "stretch at $X,200 = $((X - 1)),0,3,$H\$"
+logged "away from a line it would move nothing" 'stretch at 150,300 = none$'
+logged "at a crossing it would move the stretch alone" "stretch at $X,200 = $((X - 1)),0,3,$Y2\$"
 same "a plain drag moves the line" "$(part "$PLAIN" explorer 3)" "$((X + 40))"
 differ "and shares the change with the pane beyond" "$(part "$PLAIN" claude 3)" "$(part "$BUILT" claude 3)"
 same "a drag with ⌥ moves the line" "$(part "$HELD" explorer 3)" "$X"

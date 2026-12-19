@@ -102,6 +102,13 @@ final class SplitView: FlippedView {
 private final class DividerHandle: NSView {
     fileprivate unowned let split: SplitView
     fileprivate let index: Int
+    /// The part of the line a drag with ⌥ would move by itself, drawn in the
+    /// accent colour while ⌥ is held with the pointer here.
+    private var highlight: NSRect? {
+        didSet { if highlight != oldValue { needsDisplay = true } }
+    }
+    private var tracking: NSTrackingArea?
+    private var flagsMonitor: Any?
 
     init(split: SplitView, index: Int) {
         self.split = split
@@ -117,6 +124,78 @@ private final class DividerHandle: NSView {
             ? NSRect(x: 0, y: bounds.midY - 0.5, width: bounds.width, height: 1)
             : NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height)
         line.fill()
+        if let highlight {
+            T[.accent].setFill()
+            highlight.fill()
+        }
+    }
+
+    // MARK: The stretch a drag with ⌥ would move
+
+    private var dock: DockView? {
+        var view = superview
+        while let current = view {
+            if let dock = current as? DockView { return dock }
+            view = current.superview
+        }
+        return nil
+    }
+
+    /// Shows the stretch a drag with ⌥ at a point of the dock would move, or
+    /// with nil stops showing one.
+    fileprivate func showStretch(at point: NSPoint?) {
+        guard let point, let dock, let rect = dock.stretchRect(at: point) else {
+            highlight = nil
+            return
+        }
+        highlight = convert(rect, from: dock).intersection(bounds)
+    }
+
+    private func pointerMoved(option: Bool) {
+        guard option, let window, let dock else {
+            showStretch(at: nil)
+            return
+        }
+        showStretch(at: dock.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        // The keyboard's events go to whatever has the keyboard, so ⌥ going
+        // down or up while the pointer rests here is watched for separately.
+        if flagsMonitor == nil {
+            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                self?.pointerMoved(option: event.modifierFlags.contains(.option))
+                return event
+            }
+        }
+        pointerMoved(option: event.modifierFlags.contains(.option))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        pointerMoved(option: event.modifierFlags.contains(.option))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        stopWatching()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { stopWatching() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func stopWatching() {
+        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
+        flagsMonitor = nil
+        showStretch(at: nil)
     }
 
     override func resetCursorRects() {
@@ -246,6 +325,25 @@ final class DockView: FlippedView {
         guard let handle = rootView?.hitTest(point) as? DividerHandle,
               let id = splitViews.first(where: { $0.value === handle.split })?.key else { return nil }
         return DockLine(splitID: id, index: handle.index)
+    }
+
+    /// The stretch of a line that a drag with ⌥ at a point of the dock would
+    /// move by itself, as a bar three points thick over the line. Nil away
+    /// from a line.
+    func stretchRect(at point: NSPoint) -> NSRect? {
+        let size = bounds.size
+        guard let line = line(at: point), let split = model.node(id: line.splitID),
+              let stretch = model.stretch(of: line, at: point, in: size),
+              let at = model.position(of: line, in: size) else { return nil }
+        let length = stretch.to - stretch.from
+        return split.vertical
+            ? NSRect(x: stretch.from, y: at - 1, width: length, height: 3)
+            : NSRect(x: at - 1, y: stretch.from, width: 3, height: length)
+    }
+
+    /// Shows that stretch on its line, as holding ⌥ with the pointer there does.
+    func showStretch(at point: NSPoint) {
+        (rootView?.hitTest(point) as? DividerHandle)?.showStretch(at: point)
     }
 
     /// A drag with ⌥ held. Only the panes that touch the stretch of the line

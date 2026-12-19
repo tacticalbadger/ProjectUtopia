@@ -1132,6 +1132,17 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                         hit.mouseDown(with: down)
                     }
                 }
+            case "stretch":
+                // "stretch:x,y" logs the part of a line that a drag with ⌥ at that point
+                // of the dock would move by itself, and shows it as holding ⌥ there does.
+                let p = arg.split(separator: ",").compactMap { Double($0) }
+                if p.count == 2, let ws = current {
+                    ws.dock.layoutSubtreeIfNeeded()
+                    let point = NSPoint(x: p[0], y: p[1])
+                    let found = ws.dock.stretchRect(at: point).map { "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height))" }
+                    ws.dock.showStretch(at: point)
+                    NSLog("%@", "Utopia: stretch at \(arg) = \(found ?? "none")")
+                }
             case "layout":
                 // "layout:label" logs the tree's shape and where each group is on
                 // screen, as kind=x,y,width,height from the dock's top left.

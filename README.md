@@ -13,7 +13,9 @@ What makes it different from the editors it borrows from:
   Claude, problems, the debugger and every open file are all tabs. Drag a tab
   onto another group, onto an edge of a group to split it, onto an edge of
   the window — or right out of the window, where it becomes a window of its
-  own that takes more panes.
+  own that takes more panes. Drag the line between two groups to resize
+  them; hold `⌥` to move only the stretch of the line under the pointer and
+  leave the panes beyond it as they are.
 - **VS Code's themes and extensions.** Utopia reads VS Code's theme format
   directly, and runs VS Code extensions in an extension host of its own:
   language support, linters, formatters and debuggers. The Extensions pane
@@ -268,6 +270,7 @@ Every shortcut can be changed in the Keyboard Shortcuts pane (`⌥⌘,`).
 | `⇧⌘F` | Find in files |
 | `⌘\`, `⌥⌘\` | Split the active tab right, or down |
 | `⌃⌘N` | Move the active tab to a window of its own |
+| `⌥`-drag a line between panes | Resize only the panes at that stretch of the line (see below) |
 | `⇧⌘[` `⇧⌘]` | Previous and next tab |
 | `F12`, `⇧F12`, `⌘-click` | Go to definition, find references |
 | `F2`, `⌘.`, `⌥⇧F` | Rename, quick fix, format |
@@ -279,6 +282,26 @@ Every shortcut can be changed in the Keyboard Shortcuts pane (`⌥⌘,`).
 | `⌘⎋`, `⌥⌘K` | Show Claude, send the selection to Claude |
 | `⌥⌘G`, `⌃⇧G` | Git graph, changes |
 | `⌃⌘T` | Choose a theme, with live preview |
+
+### Resizing one pane at a time
+
+Dragging a line between panes moves the whole line, and the panes on each
+side share the change. Holding `⌥` changes only the panes that touch the line
+where you drag it:
+
+- Panes further away keep their size.
+- Where a line arrives at the dragged line from both sides at the same place
+  (a crossing), only the stretch on your side of the crossing moves. While `⌥`
+  is held over a line, the stretch that would move is drawn in the accent
+  colour.
+- A line being `⌥`-dragged snaps level with a line across from it, which makes
+  a crossing. To make the Explorer wider than the pane below it, `⌥`-drag the
+  line between those two until it snaps level with the line on the other side,
+  then `⌥`-drag the line beside the Explorer.
+
+Panes are rectangles that fill the window, so at a crossing one of the two
+lines can be staggered, never both: staggering one makes the other move as a
+single line there.
 
 ## Not there yet
 
