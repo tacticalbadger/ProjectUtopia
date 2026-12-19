@@ -47,13 +47,12 @@ final class SplitView: FlippedView {
 
     private func arrange() {
         guard !panes.isEmpty else { return }
-        let gaps = CGFloat(panes.count - 1)
-        let usable = max(0, length - gaps)
-        let total = fractions.reduce(0, +)
+        // The same arithmetic the layout's own rules use, so that what is
+        // drawn and what a drag decides cannot disagree.
+        let sizes = DockLayout.sizes(length: Double(length), fractions: fractions)
         var position: CGFloat = 0
         for (i, pane) in panes.enumerated() {
-            let share = total > 0 ? CGFloat(fractions[i] / total) : 1 / CGFloat(panes.count)
-            let size = i == panes.count - 1 ? max(0, length - position) : (usable * share).rounded()
+            let size = CGFloat(sizes[i])
             pane.frame = vertical
                 ? NSRect(x: 0, y: position, width: bounds.width, height: size)
                 : NSRect(x: position, y: 0, width: size, height: bounds.height)
