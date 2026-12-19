@@ -59,7 +59,7 @@ There are six sets of tests:
     swift run UtopiaChecks                       # the checks on a downloaded update, an alliance's rules, and the pane layout
     scripts/test-update-install.sh               # the script that puts an update in place
     node scripts/test-exthost.js                 # the extension host, without the app
-    scripts/test-panes.sh                        # the window, the panes' menus, and what extensions show
+    scripts/test-panes.sh                        # the window, the panes' menus, resizing panes, and what extensions show
     scripts/test-alliance.sh                     # Alliance, with copies of the app on this Mac
 
 The last two build the app and open Utopia windows on screen while they run.

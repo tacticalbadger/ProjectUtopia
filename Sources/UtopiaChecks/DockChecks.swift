@@ -201,6 +201,27 @@ func dockChecks() {
         try expectEqual(apart.stretch(of: line, at: CGPoint(x: 900, y: 593), in: dockSize)?.band, nil)
     }
 
+    check("two crossings each a point out of true move no pane more than a point") {
+        let left = DockNode(split: [pane(.explorer), pane(.search), pane(.gitGraph)], vertical: true,
+                            fractions: DockLayout.fractions(sizes: [151, 148, 547]))
+        let right = DockNode(split: [pane(.terminal), pane(.claude), pane(.output)], vertical: true,
+                             fractions: DockLayout.fractions(sizes: [150, 150, 546]))
+        let layout = DockLayout(root: DockNode(split: [left, right], vertical: false, fractions: [0.5, 0.5]))
+        let before = groupFrames(layout)
+        let between = DockLine(splitID: layout.root.id, index: 0)
+        let lowest = try unwrap(layout.stretch(of: between, at: CGPoint(x: 699, y: 700), in: dockSize))
+        try expectEqual(lowest, DockStretch(line: between, from: 301, to: 848, band: 2))
+        layout.isolate(lowest, in: dockSize)
+        try expectEqual(shape(layout.root), "column(row(explorer, terminal), row(search, claude), row(gitGraph, output))")
+        let after = groupFrames(layout)
+        try expect(furthest(before, after) <= 1, "a pane moved by \(furthest(before, after))")
+        // The side the stretches are measured from does not move at all.
+        for kind in [PaneKind.explorer, .search, .gitGraph] {
+            let id = try unwrap(layout.group(containing: .tool(kind))).id
+            try expectEqual(after[id], before[id])
+        }
+    }
+
     check("a line that stops deeper inside is not a crossing") {
         // row(column(g1, row(x, column(y1, y2))), column(r1, r2)), with the
         // line between r1 and r2 level with the one between y1 and y2.

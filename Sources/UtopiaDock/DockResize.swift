@@ -188,7 +188,11 @@ extension DockLayout {
             fresh.insert(several.id)
             return several
         }
+        // Where the two sides lay before, together: every band runs from the
+        // start of one to the end of the other.
+        let both = (old[before.id] ?? .zero).union(old[after.id] ?? .zero)
         var bandNodes: [DockNode] = []
+        var places: [String: CGRect] = [:]
         var right: DockNode?
         for (i, band) in bands.enumerated() {
             let first = part(before, band.before), second = part(after, band.after)
@@ -198,6 +202,12 @@ extension DockLayout {
             let node = DockNode(split: [first, second], vertical: split.vertical, fractions: [0.5, 0.5])
             fresh.insert(node.id)
             bandNodes.append(node)
+            // A band lies where its stretch does. Measured so, the bands fit
+            // their room exactly even where the two sides' boundaries are a
+            // point apart; measured from their panes they would overlap.
+            places[node.id] = split.vertical
+                ? CGRect(x: band.from, y: Double(both.minY), width: band.to - band.from, height: Double(both.height))
+                : CGRect(x: Double(both.minX), y: band.from, width: Double(both.width), height: band.to - band.from)
         }
         let even = Array(repeating: 1 / Double(bandNodes.count), count: bandNodes.count)
         let holder = DockNode(split: bandNodes, vertical: !split.vertical, fractions: even)
@@ -213,6 +223,7 @@ extension DockLayout {
         // themselves take up, so every split that is new, and the one that
         // holds them, gets its fractions from where its panes were.
         func extent(_ node: DockNode) -> CGRect? {
+            if let place = places[node.id] { return place }
             guard node.isSplit else { return old[node.id] }
             return node.children.compactMap(extent).reduce(nil) { $0?.union($1) ?? $1 }
         }

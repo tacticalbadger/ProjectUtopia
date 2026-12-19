@@ -357,6 +357,8 @@ final class DockView: FlippedView {
         guard let stretch = model.stretch(of: line, at: start, in: size) else { return }
         var own: DockLine?
         var origin = 0.0
+        // The views the drag began in, once regrouping has replaced them.
+        var outgoing: NSView?
         while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if e.type == .leftMouseUp { break }
             let now = convert(e.locationInWindow, from: nil)
@@ -365,7 +367,7 @@ final class DockView: FlippedView {
                 // Nothing is regrouped by a click, only by a drag that has begun.
                 guard abs(moved) >= 2 else { continue }
                 let line = model.isolate(stretch, in: size)
-                if stretch.band != nil { rebuildDuringDrag() }
+                if stretch.band != nil { outgoing = rebuildDuringDrag() }
                 guard let at = model.position(of: line, in: size) else { break }
                 own = line
                 origin = at
@@ -378,20 +380,25 @@ final class DockView: FlippedView {
             displayIfNeeded()
         }
         if own != nil { host?.dockChanged() }
+        // The handle and split that received the press are still running
+        // further up. Their views are kept for the whole drag, and let go
+        // only when the press has been dealt with: work queued for the main
+        // thread runs while a drag waits for the mouse, so queueing this any
+        // earlier would let them go in the middle of it.
+        if let outgoing { DispatchQueue.main.async { withExtendedLifetime(outgoing) {} } }
     }
 
-    /// Rebuilds the views while the mouse is still down on one of them. The
-    /// handle and split that received the click are still running, so the
-    /// old views are kept until this event has been dealt with, and the
+    /// Rebuilds the views while the mouse is still down on one of them, and
+    /// returns the old ones for the drag to keep until it is over. The
     /// keyboard stays with whatever had it.
-    private func rebuildDuringDrag() {
+    private func rebuildDuringDrag() -> NSView? {
         let outgoing = rootView
         let focused = window?.firstResponder as? NSView
         rebuild()
         if let focused, let window, focused.window === window, window.firstResponder !== focused {
             window.makeFirstResponder(focused)
         }
-        DispatchQueue.main.async { withExtendedLifetime(outgoing) {} }
+        return outgoing
     }
 
     func refreshTabs() {

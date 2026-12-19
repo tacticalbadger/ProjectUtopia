@@ -1124,12 +1124,30 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                     }
                     // The press goes straight to the view under it: a window that is
                     // not the key window would keep a first click to itself.
-                    if let down = event(.leftMouseDown, p[0], p[1]), let moved = event(.leftMouseDragged, p[2], p[3]),
-                       let up = event(.leftMouseUp, p[2], p[3]), let content = window.contentView, let frame = content.superview,
+                    if let down = event(.leftMouseDown, p[0], p[1]), let content = window.contentView, let frame = content.superview,
                        let hit = content.hitTest(frame.convert(down.locationInWindow, from: nil)) {
-                        NSApp.postEvent(moved, atStart: false)
-                        NSApp.postEvent(up, atStart: false)
-                        hit.mouseDown(with: down)
+                        let later = [event(.leftMouseDragged, (p[0] + p[2]) / 2, (p[1] + p[3]) / 2),
+                                     event(.leftMouseDragged, p[2], p[3]), event(.leftMouseUp, p[2], p[3])]
+                        // The press comes from the run loop, as a real one does, and not
+                        // from inside this step: work queued for the main thread waits for
+                        // a step to end, but runs while a real press is being followed.
+                        RunLoop.main.perform {
+                            // The rest arrives while the press is followed, as a hand's
+                            // would: halfway, the far point, then letting go.
+                            for (i, next) in later.enumerated() {
+                                let timer = Timer(timeInterval: 0.1 * Double(i + 1), repeats: false) { _ in
+                                    if let next { NSApp.postEvent(next, atStart: false) }
+                                }
+                                RunLoop.main.add(timer, forMode: .common)
+                            }
+                            // A drag may replace the views it began in, and the dock must
+                            // keep them until it ends. The pool takes away what the system
+                            // would otherwise hold on to them with for a while by chance.
+                            let kept = { [weak pressed = hit.superview] in pressed != nil }
+                            autoreleasepool { hit.mouseDown(with: down) }
+                            NSLog("%@", "Utopia: drag \(arg): the view pressed was kept=\(kept())")
+                        }
+                        delay = 1.5
                     }
                 }
             case "stretch":

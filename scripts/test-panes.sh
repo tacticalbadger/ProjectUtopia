@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks the window's bars, the menus of the panes, resizing them by dragging
-# the lines between them, and the pages and diffs that extensions show. A copy of Utopia is started with a settings folder of its own
+# the lines between them, and the pages and diffs that extensions show. A copy
+# of Utopia is started with a settings folder of its own
 # and the extension in scripts/fixtures, and driven by UTOPIA_RUN steps.
 #
 # It opens Utopia windows on screen while it runs, and takes about a minute.
@@ -99,8 +100,9 @@ X=$(part "$BUILT" explorer 3); X=${X:-0}
 Y1=$(part "$BUILT" search 2); Y1=$((${Y1:-1} - 1))
 Y2=$(part "$BUILT" terminal 2); Y2=$((${Y2:-1} - 1))
 H=$(($(part "$BUILT" search 2) + $(part "$BUILT" search 4)))
-run "$SHOWN;stretch:$X,200;stretch:150,300;drag:$X,300,$((X + 40)),300;layout:plain;drag:$((X + 40)),300,$X,300,alt;layout:held;drag:150,$Y1,150,$Y1,alt;layout:clicked;drag:150,$Y1,150,$((Y2 - 3)),alt;layout:level;stretch:$X,200;drag:$X,200,$((X - 30)),200,alt;layout:stretch"
+run "$SHOWN;stretch:$X,200;stretch:150,300;drag:$X,300,$((X + 40)),300;layout:plain;drag:$((X + 40)),300,$X,300,alt;layout:held;drag:150,$Y1,150,$Y1,alt;layout:clicked;drag:150,$Y1,150,$((Y2 - 3)),alt;layout:level;drag:$X,200,$X,200,alt;layout:pressed;drag:$X,200,$((X + 1)),200,alt;layout:nudged;stretch:$X,200;drag:$X,200,$((X - 30)),200,alt;layout:stretch"
 PLAIN=$(said plain); HELD=$(said held); CLICKED=$(said clicked); LEVEL=$(said level); STRETCH=$(said stretch)
+PRESSED=$(said pressed); NUDGED=$(said nudged)
 logged "with no crossing, ⌥ would move the whole line" "stretch at $X,200 = $((X - 1)),0,3,$H\$"
 logged "away from a line it would move nothing" 'stretch at 150,300 = none$'
 logged "at a crossing it would move the stretch alone" "stretch at $X,200 = $((X - 1)),0,3,$Y2\$"
@@ -110,7 +112,10 @@ same "a drag with ⌥ moves the line" "$(part "$HELD" explorer 3)" "$X"
 same "and leaves the pane beyond as it was" "$(part "$HELD" claude 3)" "$(part "$PLAIN" claude 3)"
 same "a click with ⌥ changes nothing" "$CLICKED" "$HELD"
 same "a line snaps level with the one across" "$(part "$LEVEL" search 2)" "$(part "$LEVEL" terminal 2)"
+same "a click with ⌥ at a crossing regroups nothing" "$PRESSED" "$LEVEL"
+same "nor does a drag of one point" "$NUDGED" "$LEVEL"
 same "a stretch moves by itself" "$(part "$STRETCH" explorer 3)" "$((X - 30))"
+logged "the views that drag began in last until it ends" "drag $X,200,$((X - 30)),200,alt: the view pressed was kept=true\$"
 same "the pane below it keeps its width" "$(part "$STRETCH" search 3)" "$X"
 same "and the one beside that stays where it was" "$(part "$STRETCH" terminal 1)" "$(part "$LEVEL" terminal 1)"
 same "the panes are regrouped round the stretch" "${STRETCH%% |*}" "column(row(explorer+sourceControl, gitGraph), row(search, terminal, claude))"
