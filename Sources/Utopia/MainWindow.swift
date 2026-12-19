@@ -1109,6 +1109,42 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                         window.sendEvent(down)
                     }
                 }
+            case "drag":
+                // "drag:x1,y1,x2,y2" presses on the dock at the first point, moves to
+                // the second and lets go, without touching the real pointer; ",alt"
+                // holds ⌥. Points are from the dock's top left.
+                let parts = arg.split(separator: ",").map(String.init)
+                let p = parts.prefix(4).compactMap { Double($0) }
+                if p.count == 4, let ws = current {
+                    let flags: NSEvent.ModifierFlags = parts.dropFirst(4).contains("alt") ? [.option] : []
+                    func event(_ type: NSEvent.EventType, _ x: Double, _ y: Double) -> NSEvent? {
+                        NSEvent.mouseEvent(with: type, location: ws.dock.convert(NSPoint(x: x, y: y), to: nil), modifierFlags: flags,
+                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                    }
+                    // The press goes straight to the view under it: a window that is
+                    // not the key window would keep a first click to itself.
+                    if let down = event(.leftMouseDown, p[0], p[1]), let moved = event(.leftMouseDragged, p[2], p[3]),
+                       let up = event(.leftMouseUp, p[2], p[3]), let content = window.contentView, let frame = content.superview,
+                       let hit = content.hitTest(frame.convert(down.locationInWindow, from: nil)) {
+                        NSApp.postEvent(moved, atStart: false)
+                        NSApp.postEvent(up, atStart: false)
+                        hit.mouseDown(with: down)
+                    }
+                }
+            case "layout":
+                // "layout:label" logs the tree's shape and where each group is on
+                // screen, as kind=x,y,width,height from the dock's top left.
+                if let ws = current {
+                    ws.dock.layoutSubtreeIfNeeded()
+                    let places = ws.dock.model.groups.map { group -> String in
+                        let name = group.tabs.first?.kind.rawValue ?? "empty"
+                        guard let view = ws.dock.groupViews[group.id] else { return "\(name)=?" }
+                        let r = view.convert(view.bounds, to: ws.dock)
+                        return "\(name)=\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
+                    }
+                    NSLog("%@", "Utopia: layout[\(arg)] \(ws.dock.model.root.outline) | \(places.joined(separator: " "))")
+                }
             case "dragdrop":
                 // The drop half of dragging a pane: where a pane dropped at x,y
                 // (from the dock's top left) would land, and the move itself.

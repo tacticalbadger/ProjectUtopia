@@ -106,6 +106,17 @@ public final class DockNode: Codable {
 
     public var activeTab: PaneRef? { tabs.indices.contains(active) ? tabs[active] : nil }
 
+    /// The tree in words, for logs and checks: `row(column(explorer, gitGraph), webview)`.
+    /// A group is its panes' kinds joined by "+", a file is `editor:<its id>`,
+    /// and a group with no panes is `empty`.
+    public var outline: String {
+        guard isSplit else {
+            if tabs.isEmpty { return "empty" }
+            return tabs.map { $0.kind == .editor ? "editor:\($0.id)" : $0.kind.rawValue }.joined(separator: "+")
+        }
+        return (vertical ? "column" : "row") + "(" + children.map(\.outline).joined(separator: ", ") + ")"
+    }
+
     public func copy() -> DockNode {
         guard let data = try? JSONEncoder().encode(self),
               let node = try? JSONDecoder().decode(DockNode.self, from: data) else {

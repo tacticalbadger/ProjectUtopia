@@ -4,16 +4,8 @@ import CoreGraphics
 import Foundation
 import UtopiaDock
 
-/// The tree in words: `row(column(explorer, gitGraph), webview)`. A group is
-/// its tabs' kinds joined by "+", a file is `editor:<id>`, a group with no
-/// tabs is `empty`.
-func shape(_ node: DockNode) -> String {
-    guard node.isSplit else {
-        if node.tabs.isEmpty { return "empty" }
-        return node.tabs.map { $0.kind == .editor ? "editor:\($0.id)" : $0.kind.rawValue }.joined(separator: "+")
-    }
-    return (node.vertical ? "column" : "row") + "(" + node.children.map(shape).joined(separator: ", ") + ")"
-}
+/// The tree in words: `row(column(explorer, gitGraph), webview)`.
+func shape(_ node: DockNode) -> String { node.outline }
 
 /// Fractions in thousandths. Tidying divides fractions by their sum, so they
 /// are not compared exactly.

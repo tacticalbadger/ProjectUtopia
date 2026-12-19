@@ -15,7 +15,10 @@ final class SplitView: FlippedView {
     private let panes: [NSView]
     private var handles: [DividerHandle] = []
     var onChange: (([Double]) -> Void)?
-    var minimum: CGFloat = 70
+    /// A drag that began with ⌥ held, on the divider with this index. The dock
+    /// carries it out, because it may regroup the panes and replace this view.
+    var onIndividualDrag: ((Int, NSEvent) -> Void)?
+    var minimum: CGFloat = CGFloat(DockLayout.minimumPane)
 
     init(vertical: Bool, views: [NSView], fractions: [Double]) {
         self.vertical = vertical
@@ -66,6 +69,13 @@ final class SplitView: FlippedView {
         }
     }
 
+    /// Shows fractions that a rule of the layout changed.
+    func setFractions(_ new: [Double]) {
+        guard new.count == panes.count, new != fractions else { return }
+        fractions = new
+        arrange()
+    }
+
     fileprivate func drag(divider i: Int, from event: NSEvent) {
         guard let window, length > 0 else { return }
         let start = convert(event.locationInWindow, from: nil)
@@ -90,8 +100,8 @@ final class SplitView: FlippedView {
 }
 
 private final class DividerHandle: NSView {
-    private unowned let split: SplitView
-    private let index: Int
+    fileprivate unowned let split: SplitView
+    fileprivate let index: Int
 
     init(split: SplitView, index: Int) {
         self.split = split
@@ -114,7 +124,11 @@ private final class DividerHandle: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        split.drag(divider: index, from: event)
+        if event.modifierFlags.contains(.option), let individual = split.onIndividualDrag {
+            individual(index, event)
+        } else {
+            split.drag(divider: index, from: event)
+        }
     }
 }
 
@@ -166,6 +180,8 @@ final class DockView: FlippedView {
     weak var host: DockHost?
     private var rootView: NSView?
     private(set) var groupViews: [String: DockGroupView] = [:]
+    /// The view of each split, by its node's id.
+    private(set) var splitViews: [String: SplitView] = [:]
     private var overlay: DockDropOverlay?
     var activeGroupID: String?
 
@@ -188,6 +204,7 @@ final class DockView: FlippedView {
     func rebuild() {
         rootView?.removeFromSuperview()
         groupViews = [:]
+        splitViews = [:]
         let view = build(model.root)
         view.frame = bounds
         view.autoresizingMask = [.width, .height]
@@ -210,11 +227,73 @@ final class DockView: FlippedView {
             return view
         }
         let split = SplitView(vertical: node.vertical, views: node.children.map(build), fractions: node.fractions)
+        splitViews[node.id] = split
         split.onChange = { [weak self, weak node] fractions in
             node?.fractions = fractions
             self?.host?.dockChanged()
         }
+        split.onIndividualDrag = { [weak self, weak node] index, event in
+            guard let self, let node else { return }
+            self.individualDrag(of: DockLine(splitID: node.id, index: index), from: event)
+        }
         return split
+    }
+
+    // MARK: Resizing one pane at a time
+
+    /// The line whose handle is at a point of the dock.
+    func line(at point: NSPoint) -> DockLine? {
+        guard let handle = rootView?.hitTest(point) as? DividerHandle,
+              let id = splitViews.first(where: { $0.value === handle.split })?.key else { return nil }
+        return DockLine(splitID: id, index: handle.index)
+    }
+
+    /// A drag with ⌥ held. Only the panes that touch the stretch of the line
+    /// under the pointer change size: the stretch is made a line of its own,
+    /// and the panes beyond it keep their sizes.
+    func individualDrag(of line: DockLine, from event: NSEvent) {
+        guard let window, let split = model.node(id: line.splitID) else { return }
+        let size = bounds.size
+        let vertical = split.vertical
+        let start = convert(event.locationInWindow, from: nil)
+        guard let stretch = model.stretch(of: line, at: start, in: size) else { return }
+        var own: DockLine?
+        var origin = 0.0
+        while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if e.type == .leftMouseUp { break }
+            let now = convert(e.locationInWindow, from: nil)
+            let moved = Double(vertical ? now.y - start.y : now.x - start.x)
+            if own == nil {
+                // Nothing is regrouped by a click, only by a drag that has begun.
+                guard abs(moved) >= 2 else { continue }
+                let line = model.isolate(stretch, in: size)
+                if stretch.band != nil { rebuildDuringDrag() }
+                guard let at = model.position(of: line, in: size) else { break }
+                own = line
+                origin = at
+            }
+            guard let own, let target = model.settle(own, at: origin + moved, in: size) else { continue }
+            model.move(own, to: target, in: size)
+            for (id, view) in splitViews {
+                if let node = model.node(id: id) { view.setFractions(node.fractions) }
+            }
+            displayIfNeeded()
+        }
+        if own != nil { host?.dockChanged() }
+    }
+
+    /// Rebuilds the views while the mouse is still down on one of them. The
+    /// handle and split that received the click are still running, so the
+    /// old views are kept until this event has been dealt with, and the
+    /// keyboard stays with whatever had it.
+    private func rebuildDuringDrag() {
+        let outgoing = rootView
+        let focused = window?.firstResponder as? NSView
+        rebuild()
+        if let focused, let window, focused.window === window, window.firstResponder !== focused {
+            window.makeFirstResponder(focused)
+        }
+        DispatchQueue.main.async { withExtendedLifetime(outgoing) {} }
     }
 
     func refreshTabs() {

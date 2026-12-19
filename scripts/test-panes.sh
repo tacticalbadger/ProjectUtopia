@@ -1,6 +1,6 @@
 #!/bin/sh
-# Checks the window's bars, the menus of the panes, and the pages and diffs that
-# extensions show. A copy of Utopia is started with a settings folder of its own
+# Checks the window's bars, the menus of the panes, resizing them by dragging
+# the lines between them, and the pages and diffs that extensions show. A copy of Utopia is started with a settings folder of its own
 # and the extension in scripts/fixtures, and driven by UTOPIA_RUN steps.
 #
 # It opens Utopia windows on screen while it runs, and takes about a minute.
@@ -31,8 +31,9 @@ cleanup() {
 trap cleanup EXIT
 
 # run STEPS: carries the steps out in a fresh copy, with what it logs in $LOG.
+# SUPPORT names a settings folder other than the usual one.
 run() {
-    UTOPIA_SUPPORT_DIR="$WORK/support" UTOPIA_RUN="$1;quit" "$APP" >"$LOG" 2>&1 &
+    UTOPIA_SUPPORT_DIR="${SUPPORT:-$WORK/support}" UTOPIA_RUN="$1;quit" "$APP" >"$LOG" 2>&1 &
     PID=$!
     left=240
     while kill -0 "$PID" 2>/dev/null && [ $left -gt 0 ]; do sleep 0.25; left=$((left - 1)); done
@@ -49,6 +50,23 @@ absent() {
     COUNT=$((COUNT + 1))
     if grep -qE -- "$2" "$LOG"; then echo "  FAIL  $1"; FAILED=$((FAILED + 1)); else echo "  ok    $1"; fi
 }
+
+# same "what should be true" GOT WANTED, and differ for two that must not match.
+same() {
+    COUNT=$((COUNT + 1))
+    if [ -n "$2" ] && [ "$2" = "$3" ]; then echo "  ok    $1"; else echo "  FAIL  $1 (got '$2', wanted '$3')"; FAILED=$((FAILED + 1)); fi
+}
+differ() {
+    COUNT=$((COUNT + 1))
+    if [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ]; then echo "  ok    $1"; else echo "  FAIL  $1 (got '$2' and '$3')"; FAILED=$((FAILED + 1)); fi
+}
+
+# said LABEL: what a "layout:LABEL" step logged, which is the tree's shape,
+# then " | ", then each group as kind=x,y,width,height.
+said() { sed -n "s/.*Utopia: layout\[$1\] //p" "$LOG" | tail -1; }
+# part "WHAT WAS SAID" KIND N: number N of the group whose first pane is of
+# that kind (1 x, 2 y, 3 width, 4 height).
+part() { printf '%s\n' "$1" | sed -n "s/.* $2=\([0-9,]*\).*/\1/p" | cut -d, -f"$3"; }
 
 mkdir -p "$WORK/support/extensions" "$WORK/folder"
 cp -R scripts/fixtures/webview-extension "$WORK/support/extensions/utopia-checks.webview-fixture-1.0.0"
@@ -69,6 +87,32 @@ for place in "60,100 a file in the explorer" "150,600 the explorer's empty part"
     point=${place%% *}
     logged "extensions are offered in ${place#* }" "menu at $point: .*$FIXTURE"
 done
+
+echo "resizing"
+SUPPORT="$WORK/resize"
+SHOWN="frame:60,60,1400,900;wait:2"
+run "open:$WORK/folder;$SHOWN;dragdrop:claude,996,700;pane:search;split:down;wait:1;layout:built"
+BUILT=$(said built)
+same "there is a layout to resize" "${BUILT%% |*}" "row(column(explorer+sourceControl, search), column(gitGraph, row(terminal, claude)))"
+# X is the line beside the explorer; Y1 the line under it; Y2 the line under the git graph.
+X=$(part "$BUILT" explorer 3); X=${X:-0}
+Y1=$(part "$BUILT" search 2); Y1=$((${Y1:-1} - 1))
+Y2=$(part "$BUILT" terminal 2); Y2=$((${Y2:-1} - 1))
+run "$SHOWN;drag:$X,300,$((X + 40)),300;layout:plain;drag:$((X + 40)),300,$X,300,alt;layout:held;drag:150,$Y1,150,$Y1,alt;layout:clicked;drag:150,$Y1,150,$((Y2 - 3)),alt;layout:level;drag:$X,200,$((X - 30)),200,alt;layout:stretch"
+PLAIN=$(said plain); HELD=$(said held); CLICKED=$(said clicked); LEVEL=$(said level); STRETCH=$(said stretch)
+same "a plain drag moves the line" "$(part "$PLAIN" explorer 3)" "$((X + 40))"
+differ "and shares the change with the pane beyond" "$(part "$PLAIN" claude 3)" "$(part "$BUILT" claude 3)"
+same "a drag with ⌥ moves the line" "$(part "$HELD" explorer 3)" "$X"
+same "and leaves the pane beyond as it was" "$(part "$HELD" claude 3)" "$(part "$PLAIN" claude 3)"
+same "a click with ⌥ changes nothing" "$CLICKED" "$HELD"
+same "a line snaps level with the one across" "$(part "$LEVEL" search 2)" "$(part "$LEVEL" terminal 2)"
+same "a stretch moves by itself" "$(part "$STRETCH" explorer 3)" "$((X - 30))"
+same "the pane below it keeps its width" "$(part "$STRETCH" search 3)" "$X"
+same "and the one beside that stays where it was" "$(part "$STRETCH" terminal 1)" "$(part "$LEVEL" terminal 1)"
+same "the panes are regrouped round the stretch" "${STRETCH%% |*}" "column(row(explorer+sourceControl, gitGraph), row(search, terminal, claude))"
+run "$SHOWN;layout:again"
+same "the sizes are there after a restart" "$(said again)" "$STRETCH"
+unset SUPPORT
 
 echo "pages"
 PAGE="extension:page return [fixture.opened, document.getElementById('said').textContent, document.getElementById('picture').naturalWidth > 0, document.getElementById('outside').naturalWidth > 0, fixture.secure, document.body.className]"
