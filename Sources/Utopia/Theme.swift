@@ -45,10 +45,20 @@ final class ThemeManager {
 
     private(set) var catalog: [ThemeInfo] = []
     private(set) var current: Theme
+    /// How many times the catalog has been read, so that a reading begun
+    /// earlier cannot replace one made since.
+    private var catalogReadings = 0
 
     private init() {
         current = Theme(id: "builtin:utopia-dark", name: "Utopia Dark", isDark: true, syntaxEnabled: true, colors: [:])
-        reloadCatalog()
+        // The built-in themes are known at once. The ones extensions bring are
+        // read in the background: finding them means opening the manifest of
+        // every extension on this Mac, VS Code's among them, and a first read
+        // of those files can be held up for a minute in all (by software that
+        // checks files as they are opened, for one). Nothing at launch needs
+        // them, so the first window does not wait for them.
+        catalog = (try? Core.call([ThemeInfo].self, "theme.catalog")) ?? []
+        readCatalogInBackground()
         apply()
         // Any change to the settings may change the colours or the fonts.
         NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
@@ -71,7 +81,21 @@ final class ThemeManager {
     }
 
     func reloadCatalog() {
+        catalogReadings += 1
         catalog = (try? Core.call([ThemeInfo].self, "theme.catalog", ["dirs": extensionDirs])) ?? []
+    }
+
+    /// As `reloadCatalog`, without making the main thread wait for the files.
+    /// `.themeCatalogChanged` says when the themes are there.
+    private func readCatalogInBackground() {
+        catalogReadings += 1
+        let reading = catalogReadings
+        Core.async([ThemeInfo].self, "theme.catalog", ["dirs": extensionDirs]) { [weak self] result in
+            // A reading made since this one began has the newer list.
+            guard let self, reading == self.catalogReadings, let themes = try? result.get() else { return }
+            self.catalog = themes
+            NotificationCenter.default.post(name: .themeCatalogChanged, object: nil)
+        }
     }
 
     var editorFont: NSFont {

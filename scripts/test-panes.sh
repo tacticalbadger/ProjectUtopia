@@ -1,6 +1,7 @@
 #!/bin/sh
-# Checks the window's bars, the menus of the panes, resizing them by dragging
-# the lines between them, and the pages and diffs that extensions show. A copy
+# Checks the window's bars, that the window opens without waiting for
+# extensions' themes, the menus of the panes, resizing them by dragging the
+# lines between them, and the pages and diffs that extensions show. A copy
 # of Utopia is started with a settings folder of its own
 # and the extension in scripts/fixtures, and driven by UTOPIA_RUN steps.
 #
@@ -25,16 +26,23 @@ LOG="$WORK/log"
 FAILED=0
 COUNT=0
 PID=""
+WRITER=""
 cleanup() {
     [ -n "$PID" ] && kill "$PID" 2>/dev/null
+    [ -n "$WRITER" ] && kill "$WRITER" 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 # run STEPS: carries the steps out in a fresh copy, with what it logs in $LOG.
-# SUPPORT names a settings folder other than the usual one.
+# SUPPORT names a settings folder other than the usual one, and FIXED_HOME a
+# folder for the copy to take as the home folder.
 run() {
-    UTOPIA_SUPPORT_DIR="${SUPPORT:-$WORK/support}" UTOPIA_RUN="$1;quit" "$APP" >"$LOG" 2>&1 &
+    if [ -n "${FIXED_HOME:-}" ]; then
+        CFFIXED_USER_HOME="$FIXED_HOME" UTOPIA_SUPPORT_DIR="${SUPPORT:-$WORK/support}" UTOPIA_RUN="$1;quit" "$APP" >"$LOG" 2>&1 &
+    else
+        UTOPIA_SUPPORT_DIR="${SUPPORT:-$WORK/support}" UTOPIA_RUN="$1;quit" "$APP" >"$LOG" 2>&1 &
+    fi
     PID=$!
     left=240
     while kill -0 "$PID" 2>/dev/null && [ $left -gt 0 ]; do sleep 0.25; left=$((left - 1)); done
@@ -80,6 +88,29 @@ for size in "small 700" "grown 1000" "shrunk 700" "restored 1000"; do
     set -- $size
     logged "the bar is one line high: $1" "chrome\[$1\] window=$2 bar=(2[89]|3[0-9]) "
 done
+
+# Finding the themes that extensions bring means opening every extension's
+# manifest, and a first read of one can be held up for a long time (by
+# software that checks files as they are opened, for one). Here the manifest
+# is a pipe: reading it waits until something is written to it.
+echo "opening"
+SUPPORT="$WORK/opening"
+FIXED_HOME="$WORK/home"
+SLOW="$FIXED_HOME/.vscode/extensions/utopia-checks.slow-theme-1.0.0"
+mkdir -p "$SLOW/themes"
+echo '{}' > "$SLOW/themes/slow.json"
+mkfifo "$SLOW/package.json"
+run "chrome:up;themes:early"
+logged "the window opens while an extension's themes cannot be read" 'chrome\[up\]'
+logged "with the built-in themes on offer" 'themes\[early\] .*Utopia Dark'
+(sleep 5; echo '{"name":"slow-theme","publisher":"utopia-checks","version":"1.0.0","contributes":{"themes":[{"label":"Slow Fixture Theme","uiTheme":"vs-dark","path":"./themes/slow.json"}]}}' > "$SLOW/package.json") &
+WRITER=$!
+run "themes:before;wait:8;themes:after"
+kill "$WRITER" 2>/dev/null; WRITER=""
+logged "the built-in themes are listed before the extension's can be read" 'themes\[before\] .*Utopia Dark'
+absent "and the extension's are not" 'themes\[before\] .*Slow Fixture Theme'
+logged "they are listed once they have been read" 'themes\[after\] .*Slow Fixture Theme'
+unset SUPPORT FIXED_HOME
 
 echo "menus"
 FIXTURE='Extensions ▸ \[Webview Fixture \| Open Fixture \| Show Fixture: Side View \| More Commands ▸ \[Fixture: Show a Diff\] \| Manage Extensions…\]'

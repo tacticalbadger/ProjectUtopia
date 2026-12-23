@@ -1150,6 +1150,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                         delay = 1.5
                     }
                 }
+            case "themes":
+                // "themes:label" logs the names of the themes on offer.
+                NSLog("%@", "Utopia: themes[\(arg)] \(ThemeManager.shared.catalog.map(\.name).joined(separator: " | "))")
             case "stretch":
                 // "stretch:x,y" logs the part of a line that a drag with ⌥ at that point
                 // of the dock would move by itself, and shows it as holding ⌥ there does.

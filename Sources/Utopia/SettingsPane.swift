@@ -16,6 +16,11 @@ final class SettingsModel: ObservableObject {
             self?.themes = ThemeManager.shared.catalog
             self?.revision += 1
         })
+        // The themes extensions bring are read after launch, and may arrive
+        // while the settings are on show.
+        observers.append(center.addObserver(forName: .themeCatalogChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.themes = ThemeManager.shared.catalog
+        })
         observers.append(center.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
             self?.settings = AppState.shared.settings
         })

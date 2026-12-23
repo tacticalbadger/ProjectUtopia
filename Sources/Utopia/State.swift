@@ -100,6 +100,8 @@ struct StateFile: Codable {
 
 extension Notification.Name {
     static let themeChanged = Notification.Name("utopia.themeChanged")
+    /// The list of themes on offer changed; the theme in use did not.
+    static let themeCatalogChanged = Notification.Name("utopia.themeCatalogChanged")
     static let settingsChanged = Notification.Name("utopia.settingsChanged")
     static let workspacesChanged = Notification.Name("utopia.workspacesChanged")
 }
